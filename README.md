@@ -1,5 +1,9 @@
 # ImageFlow
 
+<p align="center">
+  <img src="docs/images/imageflow-intro.png" alt="ImageFlow 照片批量处理界面" width="100%">
+</p>
+
 ImageFlow 是一款 Windows 桌面应用，将多尺寸裁剪、构图微调、水印、文件命名和批量导出集中在一个工作区中。所有编辑均以参数方式保存，**不会重命名、覆盖或修改导入的原始照片**。
 
 ## 基本使用流程
