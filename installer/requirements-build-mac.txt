@@ -1,0 +1,5 @@
+# QtCore, QtGui, QtWidgets, QtTest and QtNetwork are in Essentials.
+PySide6-Essentials==6.11.1
+Pillow==12.3.0
+PyInstaller==6.21.0
+certifi==2026.10.23

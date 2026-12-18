@@ -2,6 +2,7 @@ import json
 import hashlib
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import unittest
 from io import BytesIO
@@ -21,6 +22,9 @@ def release():
 
 class DirectReleaseTests(unittest.TestCase):
     def setUp(self):
+        platform_patch = patch("app.updater.sys", SimpleNamespace(platform="win32", maxsize=sys.maxsize))
+        platform_patch.start()
+        self.addCleanup(platform_patch.stop)
         self.asset = release()["assets"][0]
         self.line = ("a" * 64 + "  " + self.asset["name"] + "\r\n").encode()
 
@@ -135,6 +139,11 @@ class DirectReleaseTests(unittest.TestCase):
 
 
 class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        platform_patch = patch("app.updater.sys", SimpleNamespace(platform="win32", maxsize=sys.maxsize))
+        platform_patch.start()
+        self.addCleanup(platform_patch.stop)
+
     def test_release_lookup_404_has_a_separate_result(self):
         worker = UpdateCheckWorker("1.3.0")
         missing, failures = [], []
@@ -177,3 +186,68 @@ class UpdateTests(unittest.TestCase):
             worker.run()
         self.assertEqual(len(failures), 1)
         self.assertEqual(results, [])
+
+
+class MacUpdateTests(unittest.TestCase):
+    def setUp(self):
+        platform_patch = patch("app.updater.sys", SimpleNamespace(platform="darwin", maxsize=sys.maxsize))
+        platform_patch.start()
+        self.addCleanup(platform_patch.stop)
+
+    def test_release_selects_and_downloads_matching_dmg(self):
+        payload = b"test dmg"
+        data = release()
+        for arch in ("arm64", "x86_64"):
+            name = f"ImageFlow-1.4.0-macOS-{arch}.dmg"
+            data["assets"].append({"name": name, "size": len(payload),
+                "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                "browser_download_url": f"https://github.com/remake1026/ImageFlow/releases/download/v1.4.0/{name}"})
+        for arch in ("arm64", "x86_64"):
+            with self.subTest(arch=arch), patch("app.updater.platform.machine", return_value=arch):
+                update = parse_release(data, "1.3.0")
+                self.assertEqual(update["name"], f"ImageFlow-1.4.0-macOS-{arch}.dmg")
+                self.assertEqual(update["delta"], {})
+                self.assertIsNone(parse_release(data, "1.4.0"))
+                worker = UpdateDownloadWorker(update)
+                results, failures = [], []
+                worker.result.connect(results.append)
+                worker.failed.connect(failures.append)
+                with patch("app.updater._request", return_value=BytesIO(payload)):
+                    worker.run()
+                self.assertFalse(failures)
+                path = Path(results[0])
+                try:
+                    self.assertEqual(path.suffix, ".dmg")
+                    self.assertEqual(path.read_bytes(), payload)
+                finally:
+                    path.unlink()
+                data_without_mac = parse_release(release(), "1.3.0")
+                self.assertIn("unavailable", data_without_mac)
+                self.assertNotIn("url", data_without_mac)
+
+    def test_checksum_fallback_uses_matching_mac_asset(self):
+        from app.updater import check_release
+        name = "ImageFlow-1.4.0-macOS-arm64.dmg"
+        data = ("a" * 64 + "  " + name + "\n" + "b" * 64 + "  " + release()["assets"][0]["name"] + "\n").encode()
+        size = BytesIO(b"x")
+        size.status, size.headers = 206, {"Content-Range": "bytes 0-0/3"}
+        with patch("app.updater.platform.machine", return_value="arm64"), patch(
+            "app.updater._request", side_effect=[TimeoutError(), BytesIO(data), size]
+        ):
+            update = check_release("1.3.0")
+        self.assertEqual(update["name"], name)
+        self.assertEqual(update["size"], 3)
+        self.assertFalse(update["delta"])
+
+    def test_mac_update_opens_dmg_and_closes_application(self):
+        from main import MainWindow
+        window = Mock()
+        window.import_worker = window.worker = window._destination_worker = None
+        window.presets = {}
+        with patch("main.sys", SimpleNamespace(platform="darwin")), patch("main.save_presets") as save, patch(
+            "main.QDesktopServices.openUrl", return_value=True
+        ) as open_url:
+            MainWindow._on_update_downloaded(window, "/tmp/ImageFlow.dmg")
+        save.assert_called_once_with(window.presets)
+        self.assertEqual(open_url.call_args.args[0].toLocalFile(), "/tmp/ImageFlow.dmg")
+        window.close.assert_called_once()

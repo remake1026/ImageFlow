@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 from http.client import HTTPException
 import json
+import platform
+import ssl
 import re
 import shutil
 import sys
@@ -30,15 +32,27 @@ def version_tuple(value: str) -> tuple[int, int, int]:
     return tuple(int(part) for part in match.groups())
 
 
+def _installer_name(version: str) -> str:
+    if sys.platform == "darwin":
+        architecture = platform.machine()
+        if architecture not in ("arm64", "x86_64"):
+            raise ValueError("暂不支持此 Mac 处理器的更新。")
+        return f"ImageFlow-{version}-macOS-{architecture}.dmg"
+    return f"ImageFlow-{version}-Windows-x86-x64-Setup.exe"
+
+
 def parse_release(data: dict, current: str) -> dict | None:
     tag = data.get("tag_name", "")
     if version_tuple(tag) <= version_tuple(current):
         return None
     version = tag.lstrip("v")
-    name = f"ImageFlow-{version}-Windows-x86-x64-Setup.exe"
+    name = _installer_name(version)
     assets = [asset for asset in data.get("assets", []) if asset.get("name") == name]
+    if not assets and sys.platform == "darwin":
+        return {"current": current, "version": version,
+                "unavailable": f"最新版本 {version} 尚未提供适用于此 Mac 的安装包（{name}）。"}
     if len(assets) != 1:
-        raise ValueError("新版本没有找到匹配的 Windows 安装包。")
+        raise ValueError(f"新版本没有找到唯一匹配的安装包（{name}）。")
     asset = assets[0]
     url = asset.get("browser_download_url", "")
     if url != f"{RELEASES_PAGE}/download/{tag}/{name}":
@@ -52,6 +66,8 @@ def parse_release(data: dict, current: str) -> dict | None:
     result = {"current": current, "version": version, "notes": str(data.get("body") or "暂无更新说明"),
             "url": url, "sha256": digest[7:].lower(), "size": size, "name": name}
     result['delta'] = {}
+    if sys.platform == 'darwin':
+        return result
     for arch in ('x64', 'x86'):
         try:
             entries = {}
@@ -77,6 +93,9 @@ def _request(url: str, headers: dict | None = None):
     request = urllib.request.Request(url, headers={
         "User-Agent": "ImageFlow-Updater", "Accept": "application/octet-stream", **(headers or {})
     })
+    if sys.platform == "darwin":
+        import certifi
+        return urllib.request.urlopen(request, timeout=30, context=ssl.create_default_context(cafile=certifi.where()))
     return urllib.request.urlopen(request, timeout=30)
 
 
@@ -106,11 +125,12 @@ def _release_from_checksums(current: str) -> dict | None:
         if not match or match[2] in checksums:
             raise ValueError("发布校验表无效或包含重复文件。")
         checksums[match[2]] = match[1]
-    installers = [name for name in checksums if re.fullmatch(
-        r"ImageFlow-[0-9]+\.[0-9]+\.[0-9]+-Windows-x86-x64-Setup\.exe", name)]
-    if len(installers) != 1:
-        raise ValueError("发布校验表缺少唯一的 Windows 安装包。")
-    version = installers[0].split("-")[1]
+    versions = {match[1] for name in checksums if (match := re.fullmatch(
+        r"ImageFlow-([0-9]+\.[0-9]+\.[0-9]+)-(?:Windows-x86-x64-Setup\.exe|macOS-(?:arm64|x86_64)\.dmg)", name))}
+    if len(versions) != 1:
+        raise ValueError("发布校验表缺少唯一的安装包版本。")
+    version = versions.pop()
+    installer = _installer_name(version)
     if version_tuple(version) <= version_tuple(current):
         return None
     tag = f"v{version}"
@@ -120,7 +140,10 @@ def _release_from_checksums(current: str) -> dict | None:
         return {"name": name, "browser_download_url": url,
                 "digest": "sha256:" + checksums[name], "size": _asset_size(url)}
 
-    assets = [asset(installers[0])]
+    assets = [asset(installer)] if installer in checksums else []
+    if sys.platform == "darwin":
+        return parse_release({"tag_name": tag, "assets": assets,
+                              "body": "已通过 GitHub 正式发布校验表获取版本信息。"}, current)
     arch = "x64" if sys.maxsize > 2**32 else "x86"
     delta = [f"ImageFlow-{version}-{arch}-{suffix}" for suffix in ("manifest.json", "files.bin")]
     if all(name in checksums for name in delta):
@@ -209,7 +232,7 @@ class UpdateDownloadWorker(QThread):
         else:
             self.status.emit('正在下载完整安装包……')
         try:
-            with tempfile.NamedTemporaryFile(prefix="ImageFlow-update-", suffix=".exe", delete=False) as output:
+            with tempfile.NamedTemporaryFile(prefix="ImageFlow-update-", suffix=Path(self.release["name"]).suffix, delete=False) as output:
                 path = Path(output.name)
                 digest = hashlib.sha256()
                 count = 0

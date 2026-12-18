@@ -1544,10 +1544,15 @@ class MainWindow(QMainWindow):
         if release is None:
             self._info("检查更新", f"当前已是最新版本（{VERSION}）。")
             return
-        if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        if release.get("unavailable"):
+            self._info("发现新版本", release["unavailable"])
+            return
+        if sys.platform not in ("win32", "darwin") or not getattr(sys, "frozen", False):
             self._offer_release_page("发现新版本", f"最新版本：{release['version']}\n\n{release['notes']}")
             return
-        answer = QMessageBox.question(self, "发现新版本", f"当前版本：{VERSION}\n最新版本：{release['version']}\n\n{release['notes']}\n\n下载完成后将保存当前任务、关闭并更新 ImageFlow。是否继续？")
+        instruction = ("下载并校验后将保存当前任务、打开安装包并退出 ImageFlow。\n请将新版本拖入“应用程序”文件夹，替换旧版本后重新打开。"
+                       if sys.platform == "darwin" else "下载完成后将保存当前任务、关闭并更新 ImageFlow。")
+        answer = QMessageBox.question(self, "发现新版本", f"当前版本：{VERSION}\n最新版本：{release['version']}\n\n{release['notes']}\n\n{instruction}\n是否继续？")
         if answer != QMessageBox.StandardButton.Yes:
             return
         self._update_download_worker = UpdateDownloadWorker(release)
@@ -1577,15 +1582,19 @@ class MainWindow(QMainWindow):
             self.presets["browser_folder"] = self.file_browser.current_folder()
             self.presets["last_session"] = self._session_payload()
             save_presets(self.presets)
-            delta = Path(path).suffix.lower() == '.json'
-            source = _resource_path('resources/install_delta.ps1' if delta else 'resources/install_update.ps1')
-            # Run outside the installation so replacing updater resources is safe.
-            helper_dir = Path(tempfile.mkdtemp(prefix='ImageFlow-helper-'))
-            script = helper_dir / source.name
-            shutil.copy2(source, script)
-            subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                              "-AppPid", str(os.getpid()), '-Plan' if delta else '-Installer', path, "-AppPath", sys.executable],
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if sys.platform == "darwin":
+                if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+                    raise OSError("无法打开安装包，请稍后重试。")
+            else:
+                delta = Path(path).suffix.lower() == '.json'
+                source = _resource_path('resources/install_delta.ps1' if delta else 'resources/install_update.ps1')
+                # Run outside the installation so replacing updater resources is safe.
+                helper_dir = Path(tempfile.mkdtemp(prefix='ImageFlow-helper-'))
+                script = helper_dir / source.name
+                shutil.copy2(source, script)
+                subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                                  "-AppPid", str(os.getpid()), '-Plan' if delta else '-Installer', path, "-AppPath", sys.executable],
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, TypeError, ValueError) as error:
             self._error("无法启动更新", str(error))
             return
