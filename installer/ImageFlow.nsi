@@ -25,11 +25,10 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "ImageFlow contributors"
 !define MUI_ICON "..\resources\imageflow-logo.ico"
 !define MUI_UNICON "..\resources\imageflow-logo.ico"
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TEXT "此向导将引导您完成 ImageFlow 的安装。$\r$\n$\r$\n支持 Windows 10 1809 及以上（32 / 64 位）和 Windows 11。安装程序自动匹配系统位数，无需联网或另外安装 Python。$\r$\n$\r$\n您可以选择安装位置，以及是否创建桌面和开始菜单快捷方式。$\r$\n$\r$\n更新前请先关闭正在运行的 ImageFlow。"
-!insertmacro MUI_PAGE_WELCOME
-!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckDirectory
-!insertmacro MUI_PAGE_DIRECTORY
-Page custom OptionsCreate OptionsLeave
+PageEx custom
+  PageCallbacks OptionsCreate OptionsLeave
+  Caption " - 安装选项"
+PageExEnd
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\ImageFlow.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "运行 ImageFlow"
@@ -38,6 +37,8 @@ Page custom OptionsCreate OptionsLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_UNPAGE_FINISH
 !insertmacro MUI_LANGUAGE "SimpChinese"
+Var DirectoryControl
+Var BrowseControl
 Var DesktopChoice
 Var MenuChoice
 Var DesktopControl
@@ -125,24 +126,50 @@ Function .onInit
 FunctionEnd
 
 Function OptionsCreate
-  !insertmacro MUI_HEADER_TEXT "安装选项" "已自动匹配 $Architecture 版本。选择要创建的快捷方式。"
+  !insertmacro MUI_HEADER_TEXT "安装 ImageFlow ${VERSION}" "已自动匹配 $Architecture 版本，无需联网或另装运行库。"
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
     Abort
   ${EndIf}
-  ${NSD_CreateCheckbox} 0u 15u 100% 16u "创建桌面快捷方式"
+  GetDlgItem $0 $HWNDPARENT 1
+  SendMessage $0 ${WM_SETTEXT} 0 "STR:一键安装"
+  ${NSD_CreateLabel} 0u 3u 100% 12u "安装位置"
+  Pop $0
+  ${NSD_CreateDirRequest} 0u 19u 225u 14u "$INSTDIR"
+  Pop $DirectoryControl
+  ${NSD_CreateBrowseButton} 230u 18u 65u 16u "浏览…"
+  Pop $BrowseControl
+  ${NSD_OnClick} $BrowseControl BrowseDirectory
+  ${NSD_CreateCheckbox} 0u 47u 100% 16u "创建桌面快捷方式"
   Pop $DesktopControl
   ${NSD_SetState} $DesktopControl $DesktopChoice
-  ${NSD_CreateCheckbox} 0u 48u 100% 16u "创建开始菜单快捷方式"
+  ${NSD_CreateCheckbox} 0u 70u 100% 16u "创建开始菜单快捷方式"
   Pop $MenuControl
   ${NSD_SetState} $MenuControl $MenuChoice
-  ${NSD_CreateLabel} 12u 78u 90% 38u "首次安装时均默认勾选，您可以按需取消。$\r$\n安装完成后，也可以直接运行安装目录中的 ImageFlow.exe。"
+  ${NSD_CreateLabel} 0u 99u 100% 36u "支持 Windows 10 1809 及以上版本，更新前请先关闭 ImageFlow。$\r$\n安装完成后，也可以直接运行安装目录中的 ImageFlow.exe。"
   Pop $0
   nsDialogs::Show
 FunctionEnd
 
+Function BrowseDirectory
+  Pop $0
+  ${NSD_GetText} $DirectoryControl $0
+  nsDialogs::SelectFolderDialog "选择 ImageFlow 安装目录" "$0"
+  Pop $0
+  ${If} $0 != error
+    ${NSD_SetText} $DirectoryControl "$0"
+  ${EndIf}
+FunctionEnd
+
 Function OptionsLeave
+  ${NSD_GetText} $DirectoryControl $0
+  ${If} $0 == ""
+    MessageBox MB_OK|MB_ICONSTOP "请选择安装目录。"
+    Abort
+  ${EndIf}
+  GetFullPathName $INSTDIR "$0"
+  Call CheckDirectory
   ${NSD_GetState} $DesktopControl $DesktopChoice
   ${NSD_GetState} $MenuControl $MenuChoice
 FunctionEnd

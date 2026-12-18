@@ -1,5 +1,7 @@
 """Empty-workspace double clicks and their interaction with photo preview."""
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
@@ -16,20 +18,21 @@ class EmptyImportTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        with patch('main.load_presets', return_value={}), patch.object(MainWindow, '_setup_system_tray'):
+        self.folder = tempfile.TemporaryDirectory()
+        with patch('main.load_presets', return_value={'browser_folder': self.folder.name}):
             self.window = MainWindow()
         self.window.show()
         self.app.processEvents()
 
     def tearDown(self):
-        self.window._exit_requested = True
         with patch.object(self.window, '_save_last_session'):
             self.window.close()
         self.window.deleteLater()
         self.app.processEvents()
+        self.folder.cleanup()
 
     def targets(self):
-        return (self.window.photo_list.viewport(), self.window.canvas)
+        return (self.window.file_browser, self.window.size_preview_list.viewport(), self.window.canvas)
 
     def double_click(self, widget, button=Qt.MouseButton.LeftButton):
         QTest.mouseDClick(widget, button, pos=widget.rect().center())
@@ -47,6 +50,7 @@ class EmptyImportTests(unittest.TestCase):
                     dialog.reset_mock()
                     self.double_click(widget)
                     dialog.assert_called_once()
+                    self.assertEqual(Path(dialog.call_args.args[2]), Path(self.folder.name))
                     self.assertEqual(self.window.photos, [])
 
     def test_single_click_and_right_double_click_do_not_import(self):
@@ -59,13 +63,17 @@ class EmptyImportTests(unittest.TestCase):
     def test_existing_photos_disable_import_but_keep_preview_toggle(self):
         self.import_one()
         with patch('main.QFileDialog.getOpenFileNames') as dialog:
-            self.double_click(self.window.photo_list.viewport())
+            self.double_click(self.window.size_preview_list.viewport())
             self.assertFalse(self.window.canvas._result_preview)
             self.double_click(self.window.canvas)
             self.assertTrue(self.window.canvas._result_preview)
             self.double_click(self.window.canvas)
             self.assertFalse(self.window.canvas._result_preview)
             dialog.assert_not_called()
+        with patch('main.QFileDialog.getOpenFileNames', return_value=([], '')) as dialog:
+            self.double_click(self.window.file_browser)
+            dialog.assert_called_once()
+            self.assertEqual(Path(dialog.call_args.args[2]), Path(self.folder.name))
 
     def test_deleting_all_photos_reenables_both_regions(self):
         self.import_one()

@@ -1,4 +1,4 @@
-"""主画布与水印编辑器共用的紧凑切图按钮。"""
+"""水印编辑器使用的紧凑切图按钮。"""
 import sys
 from pathlib import Path
 

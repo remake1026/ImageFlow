@@ -8,12 +8,13 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 from app.qt.QtCore import QPointF, Qt
-from app.qt.QtGui import QImage
+from app.qt.QtGui import QColorSpace
 from qt_test_support import QTest
 from app.qt.QtWidgets import QApplication, QWidget
 
 from app.crop_canvas import CropCanvas
 from app.detail_preview import DetailPreviewLoader, load_detail_image
+from app.image_processor import load_thumbnail, pil_to_pixmap
 from app.models import CropSettings, SizeTemplate, WatermarkSettings
 
 
@@ -69,6 +70,47 @@ class DetailPreviewTests(unittest.TestCase):
         path = self.root / 'transparent.png'
         Image.new('RGBA', (50, 50), (255, 0, 0, 64)).save(path)
         self.assertEqual(load_detail_image(str(path)).pixelColor(0, 0).alpha(), 64)
+
+    def test_linear_rgb_is_displayed_as_srgb_in_all_preview_paths(self):
+        path = self.root / 'linear.png'
+        profile = bytes(QColorSpace(QColorSpace.NamedColorSpace.SRgbLinear).iccProfile())
+        source = Image.new('RGBA', (32, 16), (64, 128, 192, 170))
+        source.putpixel((1, 0), (192, 64, 128, 255))
+        source.save(path, icc_profile=profile)
+        with patch('app.image_processor.thumbnail_cache_root', return_value=self.root / 'cache'):
+            fresh = load_thumbnail(str(path))
+            with patch('app.image_processor.read_preview_pixels', side_effect=AssertionError('cache miss')):
+                cached = load_thumbnail(str(path))
+        self.assertEqual(fresh.tobytes(), cached.tobytes())
+        detail = load_detail_image(str(path), max_pixels=128)
+        self.assertLessEqual(detail.sizeInBytes(), 128 * 4)
+        for preview in (pil_to_pixmap(fresh).toImage(), detail):
+            pixel = preview.pixelColor(preview.width() // 2, preview.height() // 2).getRgb()
+            for value, expected in zip(pixel[:3], (137, 188, 225)):
+                self.assertAlmostEqual(value, expected, delta=1)
+            self.assertEqual(pixel[3], 170)
+
+    def test_missing_and_invalid_profiles_preserve_rgba(self):
+        for profile in (None, b'invalid ICC'):
+            with self.subTest(profile=profile):
+                path = self.root / f'fallback-{bool(profile)}.png'
+                color = (23, 114, 208, 255)
+                Image.new('RGBA', (10, 10), color).save(path, icc_profile=profile)
+                with patch('app.image_processor.thumbnail_cache_root', return_value=self.root / 'cache'):
+                    self.assertEqual(load_thumbnail(str(path)).getpixel((0, 0)), color)
+                self.assertEqual(load_detail_image(str(path)).pixelColor(0, 0).getRgb(), color)
+
+    def test_16_bit_grayscale_keeps_midtones_and_transparent_value(self):
+        path = self.root / 'gray16.png'
+        source = Image.new('I;16', (3, 1))
+        for x, value in enumerate((32768, 32769, 65535)):
+            source.putpixel((x, 0), value)
+        source.save(path, transparency=32768)
+        with patch('app.image_processor.thumbnail_cache_root', return_value=self.root / 'cache'):
+            preview = load_thumbnail(str(path))
+        self.assertEqual(preview.getpixel((0, 0)), (128, 128, 128, 0))
+        self.assertEqual(preview.getpixel((1, 0)), (128, 128, 128, 255))
+        self.assertEqual(preview.getpixel((2, 0)), (255, 255, 255, 255))
 
     def test_cache_reuse_and_source_replacement(self):
         path = self.make_image('source.png', 'red')

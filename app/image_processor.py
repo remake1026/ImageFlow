@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from io import BytesIO
 import os
 import sys
 import tempfile
@@ -9,8 +10,8 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from PIL import Image, ImageDraw, ImageOps
-from app.qt.QtGui import QImage, QPixmap
+from PIL import Image, ImageCms, ImageDraw, ImageOps
+from app.qt.QtGui import QIcon, QImage, QPixmap
 
 from .models import CropSettings, SizeTemplate, WatermarkSettings
 
@@ -19,6 +20,16 @@ def open_oriented(path: str) -> Image.Image:
     """读取图片并应用 EXIF 方向；调用方负责关闭图片。"""
     source = Image.open(path)
     return ImageOps.exif_transpose(source)
+
+
+def rotate_photo(image: Image.Image, rotation: int) -> Image.Image:
+    """按顺时针角度翻转像素，不插值，避免 90° 旋转损失画质。"""
+    transpose = {
+        90: Image.Transpose.ROTATE_270,
+        180: Image.Transpose.ROTATE_180,
+        270: Image.Transpose.ROTATE_90,
+    }.get(rotation % 360)
+    return image.transpose(transpose) if transpose is not None else image
 
 
 def output_size(
@@ -98,6 +109,7 @@ def render_image(
     watermark_path: str,
     watermark: WatermarkSettings,
     preserve_source_resolution: bool = False,
+    rotation: int = 0,
 ) -> tuple[Image.Image, Optional[bytes], Optional[bytes]]:
     """返回最终图像和可选 ICC / EXIF 数据，始终由原图分辨率生成。"""
     with Image.open(source_path) as raw:
@@ -113,6 +125,7 @@ def render_image(
             exif_bytes: Optional[bytes] = exif.tobytes()
         else:
             exif_bytes = None
+    source = rotate_photo(source, rotation)
     target_size = output_size(source.size, template, preserve_source_resolution)
     aspect = target_size[0] / target_size[1]
     result = source.crop(crop_box(source.size, aspect, crop))
@@ -122,12 +135,58 @@ def render_image(
     return result, icc, exif_bytes
 
 
-def pil_to_pixmap(image: Image.Image) -> QPixmap:
-    rgba = image.convert("RGBA")
+def pil_to_qimage(image: Image.Image) -> QImage:
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
     # Qt5 borrows this buffer; keep it alive until QImage.copy() owns the pixels.
     pixels = rgba.tobytes("raw", "RGBA")
     qimage = QImage(pixels, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888)
-    return QPixmap.fromImage(qimage.copy())
+    return qimage.copy()
+
+
+def pil_to_pixmap(image: Image.Image) -> QPixmap:
+    return QPixmap.fromImage(pil_to_qimage(image))
+
+
+def photo_icon(pixmap: QPixmap) -> QIcon:
+    """选中和悬停时用原缩略图，避免系统给照片染上高亮色。"""
+    icon = QIcon()
+    for mode in (QIcon.Mode.Normal, QIcon.Mode.Active, QIcon.Mode.Selected):
+        icon.addPixmap(pixmap, mode)
+    return icon
+
+
+def read_preview_pixels(image: Image.Image, bounds: tuple[int, int]) -> Image.Image:
+    """在原图坐标中限制尺寸，并将嵌入的 ICC 颜色转换为界面使用的 sRGB。"""
+    if image.format in {"JPEG", "MPO"}:
+        image.draft(image.mode, bounds)
+    # 缩放前展开调色板和透明色，避免透明边缘失真。
+    pixels = image
+    if image.mode.startswith("I;16"):
+        # 直接转 RGBA 会把大于 255 的灰度值全部截成白色。
+        gray = image.convert("I")
+        pixels = gray.point(lambda value: value / 257 + 0.5).convert("L")
+        if "transparency" in pixels.info:
+            alpha = bytearray([255]) * 65536
+            alpha[pixels.info.pop("transparency")] = 0
+            pixels.putalpha(gray.point(alpha, "L"))
+    if pixels.mode == "P" or "transparency" in pixels.info:
+        pixels = pixels.convert("LA" if pixels.mode == "L" else "RGBA")
+    pixels.thumbnail(bounds, Image.Resampling.LANCZOS)
+    ImageOps.exif_transpose(pixels, in_place=True)
+    profile = pixels.info.get("icc_profile")
+    if profile:
+        try:
+            # CMYK、灰度等配置必须作用在原色彩模式上，再附回透明度。
+            color = pixels.getchannel("L") if pixels.mode == "LA" else pixels
+            result = ImageCms.profileToProfile(
+                color, BytesIO(profile), ImageCms.createProfile("sRGB"), outputMode="RGB"
+            )
+            result.putalpha(pixels.getchannel("A") if pixels.mode in {"LA", "RGBA"} else 255)
+            return result
+        except (ImageCms.PyCMSError, TypeError, ValueError):
+            # 配置损坏或与像素模式不匹配时，仍能预览照片。
+            pass
+    return pixels.convert("RGBA")
 
 
 def thumbnail_cache_root() -> Path:
@@ -181,9 +240,9 @@ def _thumbnail_cache_path(path: str, max_edge: int) -> Path:
     source = Path(path)
     stat = source.stat()
     signature = (
-        f"v2|{source.resolve(strict=False)}|{stat.st_size}|{stat.st_mtime_ns}|{max_edge}"
+        f"v3-srgb|{source.resolve(strict=False)}|{stat.st_size}|{stat.st_mtime_ns}|{max_edge}"
     ).encode("utf-8", errors="surrogatepass")
-    return thumbnail_cache_root() / f"{hashlib.sha256(signature).hexdigest()}.webp"
+    return thumbnail_cache_root() / f"{hashlib.sha256(signature).hexdigest()}.png"
 
 
 def load_thumbnail(path: str, max_edge: int = 1600) -> Image.Image:
@@ -191,26 +250,21 @@ def load_thumbnail(path: str, max_edge: int = 1600) -> Image.Image:
     cache_path = _thumbnail_cache_path(path, max_edge)
     try:
         with Image.open(cache_path) as cached:
-            return cached.convert("RGBA").copy()
+            return cached.convert("RGBA")
     except (OSError, ValueError):
         pass
 
-    # JPEG 可在解码阶段直接降采样，比先完整解码数千万像素再缩小明显更快。
     with Image.open(path) as image:
-        if (image.format or "").upper() in {"JPEG", "MPO"}:
-            image.draft("RGB", (max_edge, max_edge))
-        oriented = ImageOps.exif_transpose(image)
-        preview = oriented.convert("RGBA")
-        preview.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-        result = preview.copy()
+        result = read_preview_pixels(image, (max_edge, max_edge))
+    result.info.clear()  # 缓存只保存已校色、已校正方向的像素。
 
     # 缓存失败不能影响正常导入。临时文件使用进程和线程编号，避免并行导入冲突。
     temp_path = cache_path.with_name(
-        f"{cache_path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.webp"
+        f"{cache_path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png"
     )
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        result.save(temp_path, format="WEBP", quality=88, method=0)
+        result.save(temp_path, format="PNG", compress_level=1)
         temp_path.replace(cache_path)
     except OSError:
         try:

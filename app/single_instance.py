@@ -61,7 +61,7 @@ class SingleInstance(QObject):
                 socket.disconnectFromServer()
                 return False
             if time.monotonic() >= deadline:
-                raise RuntimeError("ImageFlow 已在运行，但暂时无法唤起。请稍后重试，或从托盘图标打开。")
+                raise RuntimeError("ImageFlow 已在运行，但暂时无法唤起。请稍后重试。")
             time.sleep(0.05)
 
     def _activate(self) -> None:

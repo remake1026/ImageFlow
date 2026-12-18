@@ -60,11 +60,12 @@ class CropCanvas(QWidget):
         watermark: WatermarkSettings,
         preview_identity=None,
         source_path: str = "",
+        photo_rotation: int = 0,
     ) -> None:
         if preview_identity != self._preview_identity:
             self._preview_identity = preview_identity
             self.reset_preview_view()
-        self._detail_loader.set_source(source_path)
+        self._detail_loader.set_source(source_path, photo_rotation)
         self._pixmap = pil_to_pixmap(image) if image is not None else QPixmap()
         self._template, self._crop, self._watermark = template, crop, watermark
         # 拖动裁剪框时会频繁刷新画布。水印文件未变时复用已经解码的 QPixmap，
@@ -419,13 +420,18 @@ class CropCanvas(QWidget):
             self._schedule_detail_refresh()
             event.accept()
             return
-        if self._result_preview or not self._crop or not self._frame.contains(self._view_to_canvas(event.position())):
+        # 触控板可能只提供像素增量。横向滚动和手势结束时的零增量不应修改裁剪。
+        delta_y = event.angleDelta().y() or event.pixelDelta().y()
+        if not delta_y or self._result_preview or not self._crop or self._pixmap.isNull():
+            event.ignore()
+            return
+        self._layout()
+        if not self._frame.contains(self._view_to_canvas(event.position())):
             event.ignore()
             return
         # 鼠标所在位置是缩放锚点：缩放的是裁剪框，原图不移动。
-        self._layout()
         old_zoom = self._crop.zoom
-        factor = 1.12 if event.angleDelta().y() > 0 else 1 / 1.12
+        factor = 1.12 if delta_y > 0 else 1 / 1.12
         new_zoom = max(1.0, min(12.0, old_zoom * factor))
         if new_zoom == old_zoom:
             return

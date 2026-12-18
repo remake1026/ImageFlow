@@ -342,6 +342,9 @@ QListWidget#sizePreviewList::item:selected:!active {
     border: 2px solid @accent@;
     border-bottom: 2px solid @accent@;
 }
+QListWidget#sizePreviewList::item:selected:hover {
+    border-color: @accent_hover@;
+}
 
 /* 尺寸清单的滚动视口使用实底，避免半透明页面滚动时出现暗影残留。 */
 QListWidget#templateList,

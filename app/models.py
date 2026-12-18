@@ -91,6 +91,7 @@ class PhotoItem:
     id: str = field(default_factory=lambda: uuid4().hex)
     crop_by_template: dict[str, CropSettings] = field(default_factory=dict)
     watermark_by_template: dict[str, WatermarkSettings] = field(default_factory=dict)
+    rotation: int = 0  # EXIF 校正后顺时针旋转的角度，仅保存编辑参数。
 
     @property
     def filename(self) -> str:
@@ -106,6 +107,7 @@ class PhotoItem:
         return {
             "path": self.path,
             "id": self.id,
+            "rotation": self.rotation,
             "crop_by_template": {key: value.to_dict() for key, value in self.crop_by_template.items()},
             "watermark_by_template": {key: value.to_dict() for key, value in self.watermark_by_template.items()},
         }
@@ -115,6 +117,7 @@ class PhotoItem:
         return cls(
             path=data["path"],
             id=data.get("id", uuid4().hex),
+            rotation=int(data.get("rotation", 0)) % 360,
             crop_by_template={k: CropSettings.from_dict(v) for k, v in data.get("crop_by_template", {}).items()},
             watermark_by_template={k: WatermarkSettings.from_dict(v) for k, v in data.get("watermark_by_template", {}).items()},
         )
@@ -123,6 +126,8 @@ class PhotoItem:
 @dataclass
 class ExportSettings:
     output_folder: str = ""
+    shared_export: bool = False
+    shared_folder: str = ""
     image_format: str = "JPG"
     jpg_quality: int = 100
     preserve_source_resolution: bool = True
@@ -142,6 +147,7 @@ class ExportSettings:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data.pop("replace_original_name", None)
+        data.pop("shared_export", None)
         return data
 
     @classmethod

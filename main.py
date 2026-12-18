@@ -9,16 +9,18 @@ import tempfile
 import sys
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 from PIL import Image
-from app.qt.QtCore import Qt, QEvent, QPoint, QRect, QSize, QTimer, Signal, QItemSelectionModel, QUrl
-from app.qt.QtGui import QAction, QColor, QCursor, QFontMetrics, QIcon, QKeySequence, QShortcut, QPainter, QPen, QPixmap, QIntValidator, QDesktopServices
+from app.qt.QtCore import Qt, QEvent, QObject, QPoint, QRect, QSize, QTimer, Signal, QItemSelectionModel, QUrl
+from app.qt.QtGui import QAction, QColor, QFontMetrics, QIcon, QKeySequence, QShortcut, QPainter, QPen, QPixmap, QIntValidator, QDesktopServices
 from app.qt.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QProgressDialog, QScrollArea,
     QAbstractScrollArea, QSplitter, QSpinBox, QToolButton, QVBoxLayout, QWidget, QSizePolicy,
-    QStyle, QStyleOptionViewItem, QStyledItemDelegate, QTabWidget, QMenu, QSystemTrayIcon,
+    QStyle, QStyleOptionViewItem, QStyledItemDelegate, QTabWidget, QMenu,
+    QAbstractSlider, QAbstractSpinBox, QComboBox, QPlainTextEdit, QTextEdit,
 )
 
 from app.theme import ACCENT, SELECTION, HOVER_BACKGROUND, render_theme, theme_color
@@ -29,23 +31,41 @@ from app.anchor_selector import AnchorSelector
 from app.crop_preview_dialog import CropPreviewDialog, create_crop_icon
 from app.management_dialog import ManagementDialog
 from app.watermark_editor_dialog import WatermarkEditorDialog
-from app.exporter import ExportJob, ExportWorker, OutputSizeEstimateWorker, build_filename
+from app.exporter import ExportJob, ExportWorker, OutputSizeEstimateWorker, build_filename, SharedDestinationWorker
+from app.file_browser import FileBrowser, path_key
 from app.importer import ImportResult, ImportWorker
-from app.image_processor import crop_box, load_thumbnail, output_size, paste_watermark, pil_to_pixmap
+from app.image_processor import crop_box, load_thumbnail, output_size, paste_watermark, photo_icon, pil_to_pixmap, rotate_photo
 from app.models import CropSettings, ExportSettings, PhotoItem, SizeTemplate, WatermarkSettings, builtin_templates
 from app.product_catalog import load_product_catalog
 from app.window_style import CustomTitleBar, frameless_native_event
 from app.slider_value_control import ResettableSlider, SliderValueControl
 from app.presets import load_presets, save_presets
 from app.project_io import load_project, save_project
-from app.photo_navigation import PhotoNavigation
 from app.single_instance import SingleInstance
+from app.shared_export_dialog import SharedExportDialog
 from app.updater import UpdateCheckWorker, UpdateDownloadWorker
 from app.version import VERSION
 
 
-IMAGE_FILTER = "图片文件 (*.jpg *.jpeg *.png *.webp *.tif *.tiff *.bmp);;所有文件 (*)"
-IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
+IMAGE_FILTER = "图片文件 (*.jpg *.jpeg *.jfif *.png *.webp *.tif *.tiff *.bmp);;所有文件 (*)"
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".tif", ".tiff", ".bmp"}
+
+
+class ThumbnailToolTipFilter(QObject):
+    """仅保留底部缩略图的照片信息提示。"""
+
+    def eventFilter(self, receiver, event):  # type: ignore[no-untyped-def]
+        if event.type() == QEvent.Type.ToolTip:
+            strip = receiver.parentWidget() if isinstance(receiver, QWidget) else None
+            if (
+                isinstance(strip, FixedThumbnailList)
+                and receiver is strip.viewport()
+                and strip.itemAt(event.pos()) is not None
+            ):
+                return False
+            event.ignore()
+            return True
+        return False
 
 
 class SequenceArrowButton(QToolButton):
@@ -165,15 +185,20 @@ class TemplateCheckDelegate(QStyledItemDelegate):
         painter.fillRect(option.rect, background)
         if selected:
             painter.fillRect(QRect(option.rect.left(), option.rect.top(), 3, option.rect.height()), QColor(ACCENT))
-        box = QRect(option.rect.left() + 6, option.rect.center().y() - 8, 16, 16)
+        # 与默认委托处理点击时使用同一复选框区域。
+        check_option = QStyleOptionViewItem(option)
+        self.initStyleOption(check_option, index)
+        box = option.widget.style().subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator, check_option, option.widget
+        )
         painter.setBrush(QColor("#0B0D0F"))
         painter.setPen(QPen(QColor(255, 255, 255, 38), 1))
         painter.drawRoundedRect(box, 3, 3)
         check_state = index.data(Qt.ItemDataRole.CheckStateRole)
         if check_state == Qt.CheckState.Checked or check_state == 2:
             painter.setPen(QPen(QColor(ACCENT), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.drawLine(box.left() + 4, box.center().y(), box.left() + 7, box.bottom() - 4)
-            painter.drawLine(box.left() + 7, box.bottom() - 4, box.right() - 3, box.top() + 4)
+            painter.drawLine(box.left() + 3, box.center().y(), box.center().x(), box.bottom() - 3)
+            painter.drawLine(box.center().x(), box.bottom() - 3, box.right() - 3, box.top() + 3)
         painter.setPen(QColor("#F5F5F5") if selected else QColor("#B9B9B9"))
         painter.drawText(option.rect.adjusted(30, 0, -6, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, str(index.data(Qt.ItemDataRole.DisplayRole) or ""))
         painter.restore()
@@ -322,10 +347,7 @@ class MainWindow(QMainWindow):
         self.thumbnail_cache: dict[str, Image.Image] = {}
         self._undo_stack: list[dict[str, object]] = []
         self._restoring_undo = False
-        self._exit_requested = False
-        self._tray_icon = None
         self._syncing = False
-        self._syncing_photo_selection = False
         # 拖动裁剪框时只刷新画布；缩略图条在用户停下后再批量重绘，避免水印
         # 合成抢占主线程造成拖动卡顿。
         self._size_preview_refresh_timer = QTimer(self)
@@ -340,6 +362,8 @@ class MainWindow(QMainWindow):
         self._estimated_output_bytes: Optional[int] = None
         self._size_estimate_worker: Optional[OutputSizeEstimateWorker] = None
         self.worker: Optional[ExportWorker] = None
+        self._destination_worker = None
+        self._pending_shared_export = None
         self._update_check_worker = None
         self._update_download_worker = None
         self._exporting_photos: list[PhotoItem] = []
@@ -347,18 +371,18 @@ class MainWindow(QMainWindow):
         self.startup_worker: Optional[ImportWorker] = None
         self.presets = load_presets()
         self.product_catalog = load_product_catalog()
+        recent = self.presets.get("recent_color_by_sku", self.presets.get("recent_color_by_product", {}))
         self.recent_color_by_sku: dict[str, str] = {
             sku: color
-            for sku, color in self.presets.get("recent_color_by_sku", self.presets.get("recent_color_by_product", {})).items()
+            for sku, color in (recent if isinstance(recent, dict) else {}).items()
             if isinstance(sku, str) and isinstance(color, str)
         }
         self._build_ui()
-        self._setup_system_tray()
         self._restore_last_session()
         self._refresh_template_list()
         self._write_export_controls()
         # 先用占位图构建界面，让窗口立即出现；上次会话的照片随后在后台解码。
-        self._refresh_photo_list(cached_only=True)
+        self._refresh_photo_list()
         self._refresh_size_preview_selector()
         self._sync_crop_controls()
         self._sync_watermark_controls()
@@ -384,8 +408,7 @@ class MainWindow(QMainWindow):
         toolbar.setMovable(False)
         toolbar.setIconSize(QSize(18, 18))
         actions = [
-            ("导入照片", self.import_photos), ("保存项目", self.save_project),
-            ("打开项目", self.open_project),
+            ("保存项目", self.save_project), ("打开项目", self.open_project),
         ]
         for text, handler in actions:
             action = QAction(text, self)
@@ -411,9 +434,29 @@ class MainWindow(QMainWindow):
         self._toolbar_right_reserve = QWidget()
         self._toolbar_right_reserve.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(self._toolbar_right_reserve)
-        navigation = PhotoNavigation(self.previous_photo, self.next_photo, self._toolbar_crop_group)
-        self._toolbar_crop_layout.addWidget(navigation)
-        self._photo_navigation_buttons = [navigation.previous_button, navigation.next_button]
+        self._photo_navigation_shortcuts = []
+        for key, handler in ((Qt.Key.Key_Left, self.previous_photo), (Qt.Key.Key_Right, self.next_photo)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(handler)
+            self._photo_navigation_shortcuts.append(shortcut)
+        QApplication.instance().focusChanged.connect(self._update_photo_navigation_shortcuts)
+        self._photo_rotation_buttons = []
+        for label, filename, angle in (
+            ("向左旋转 90°", "photo-rotate-left.svg", -90),
+            ("向右旋转 90°", "photo-rotate-right.svg", 90),
+        ):
+            button = QToolButton(self._toolbar_crop_group)
+            button.setObjectName("photoNavigationButton")
+            button.setIcon(QIcon(str(_resource_path("resources/" + filename))))
+            button.setIconSize(QSize(20, 20))
+            button.setFixedSize(28, 32)
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _checked=False, angle=angle: self.rotate_current_photo(angle))
+            self._toolbar_crop_layout.addWidget(button)
+            self._photo_rotation_buttons.append(button)
         self._toolbar_crop_layout.addSpacing(6)
         self.restore_composition_preview_button = QPushButton("恢复初始裁剪预览")
         self.restore_composition_preview_button.setObjectName("restoreCompositionPreviewButton")
@@ -422,10 +465,14 @@ class MainWindow(QMainWindow):
         self._toolbar_crop_layout.addWidget(self.restore_composition_preview_button)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setObjectName("mainSplitter")
-        splitter.addWidget(self._build_left_panel())
+        self.file_browser = FileBrowser(self.presets.get("browser_folder"))
+        self.file_browser.add_button.clicked.connect(self.import_photos)
+        self.file_browser.delete_button.clicked.connect(self.delete_selected_photos)
+        self.file_browser.installEventFilter(self)
+        splitter.addWidget(self.file_browser)
         self._center_panel = self._build_center_panel()
         splitter.addWidget(self._center_panel)
-        self.photo_list.viewport().installEventFilter(self)
+        self.size_preview_list.viewport().installEventFilter(self)
         self.canvas.installEventFilter(self)
         splitter.addWidget(self._build_right_panel())
         splitter.setChildrenCollapsible(False)
@@ -472,37 +519,6 @@ class MainWindow(QMainWindow):
         reserve_width = max(0, self._main_toolbar.width() - (canvas_right - toolbar_left) - 5)
         self._toolbar_right_reserve.setFixedWidth(reserve_width)
 
-    def _build_left_panel(self) -> QWidget:
-        panel = QWidget()
-        panel.setObjectName("leftPanel")
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
-        heading = QLabel("已导入照片")
-        heading.setObjectName("panelHeading")
-        layout.addWidget(heading)
-        self.photo_list = QListWidget()
-        self.photo_list.setObjectName("photoList")
-        self.photo_list.setToolTip("没有照片时，双击空白处导入图片")
-        self.photo_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
-        self.photo_list.setIconSize(QSize(42, 42))
-        self.photo_list.setSpacing(4)
-        self.photo_list.currentRowChanged.connect(self._on_photo_changed)
-        self.photo_list.itemSelectionChanged.connect(self._on_photo_list_selection_changed)
-        self._add_select_all_shortcut(self.photo_list)
-        layout.addWidget(self.photo_list)
-        row = QHBoxLayout()
-        add = QPushButton("导入")
-        add.setObjectName("secondaryButton")
-        add.clicked.connect(self.import_photos)
-        delete = QPushButton("删除选中")
-        delete.setObjectName("dangerButton")
-        delete.clicked.connect(self.delete_selected_photos)
-        row.addWidget(add)
-        row.addWidget(delete)
-        layout.addLayout(row)
-        return panel
-
     def _build_center_panel(self) -> QWidget:
         panel = QWidget()
         panel.setObjectName("centerPanel")
@@ -512,7 +528,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
         self.canvas = CropCanvas()
         self.canvas.setObjectName("cropCanvas")
-        self.canvas.setToolTip("没有照片时双击导入；Alt + 滚轮缩放视图；空格 + 左键拖动画面；双击裁剪框切换成图预览")
+        self.canvas.setToolTip("没有照片时双击导入；←/→ 切换照片；Shift + 方向键微调构图；Alt + 滚轮缩放视图；空格 + 左键拖动画面；双击裁剪框切换成图预览")
         self.canvas.crop_changed.connect(self._on_canvas_crop_changed)
         self.canvas.watermark_changed.connect(self._on_canvas_watermark_changed)
         self.canvas.restore_requested.connect(self.auto_center)
@@ -575,9 +591,9 @@ class MainWindow(QMainWindow):
         self.size_preview_list.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         self.size_preview_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.size_preview_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.size_preview_list.setToolTip("当前尺寸下的全部照片预览；支持 Ctrl / Shift 多选，并与左侧照片列表同步")
-        self.size_preview_list.itemSelectionChanged.connect(self._on_size_preview_selection_changed)
-        self.size_preview_list.itemClicked.connect(self._on_size_preview_photo_clicked)
+        self.size_preview_list.setToolTip("点击切换编辑照片，或使用左右方向键；按 Ctrl 或 Shift 多选；双击空白预览条可导入第一批照片")
+        self.size_preview_list.currentRowChanged.connect(self._on_photo_changed)
+        self.size_preview_list.itemSelectionChanged.connect(self._update_export_selected_button)
         self._add_select_all_shortcut(self.size_preview_list)
         layout.addWidget(self.size_preview_list)
         return panel
@@ -640,15 +656,27 @@ class MainWindow(QMainWindow):
         export_footer_layout.setContentsMargins(16, 0, 16, 0)
         export_footer_layout.setSpacing(8)
 
-        self.export_all_button = QPushButton("一键导出全部")
+        export_actions = QHBoxLayout()
+        export_actions.setSpacing(8)
+        self.export_shared_button = QPushButton("共享导出")
+        self.export_shared_button.setObjectName("secondaryExportButton")
+        self.export_shared_button.setProperty("footerButton", True)
+        shared_menu = QMenu(self.export_shared_button)
+        shared_menu.addAction("导出全部照片", lambda: self.start_export(shared=True))
+        shared_menu.addAction("导出选中照片", lambda: self.start_export_selected(shared=True))
+        self.export_shared_button.setMenu(shared_menu)
+
+        self.export_all_button = QPushButton("本地导出")
         self.export_all_button.setObjectName("primaryButton")
         self.export_all_button.setProperty("footerButton", True)
         # clicked 会携带 checked 状态；显式无参调用可保证始终导出全部已导入照片。
         self.export_all_button.clicked.connect(lambda: self.start_export())
-        export_footer_layout.addWidget(self.export_all_button)
+        export_actions.addWidget(self.export_all_button, 1)
+        export_actions.addWidget(self.export_shared_button, 1)
+        export_footer_layout.addLayout(export_actions)
         self.export_selected_button = QPushButton("导出选中照片")
         self.export_selected_button.setObjectName("secondaryExportButton")
-        self.export_selected_button.setToolTip("导出左侧列表当前选中的一张或多张照片（支持 Ctrl / Shift 多选）")
+        self.export_selected_button.setToolTip("导出底部预览条当前选中的一张或多张照片（支持 Ctrl / Shift 多选）")
         self.export_selected_button.clicked.connect(self.start_export_selected)
         export_footer_layout.addWidget(self.export_selected_button)
         self._update_export_selected_button()
@@ -823,6 +851,7 @@ class MainWindow(QMainWindow):
 
     def clear_naming_fields(self) -> None:
         """只清空本次命名输入，保留下拉选项和后台产品数据。"""
+        self._push_undo_state()
         controls = (
             self.brand_edit, self.sku_combo, self.color_combo, self.date_edit,
             self.sequence_spin, self.replace_original_name_check,
@@ -841,7 +870,7 @@ class MainWindow(QMainWindow):
                 control.blockSignals(blocked)
         self._read_export_controls()
         self._update_naming_rule_preview()
-        self.statusBar().showMessage("已清空命名，将保留原图片名。", 3000)
+        self.statusBar().showMessage("已清空命名，将保留原图片名。可按 Ctrl+Z 撤销。", 3000)
 
     def _on_sku_changed(self, sku: str) -> None:
         colors = self.product_catalog.get(sku.strip(), [])
@@ -950,55 +979,33 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(14)
 
-        top_grid = QGridLayout()
-        top_grid.setHorizontalSpacing(12)
-        top_grid.setVerticalSpacing(6)
-        top_grid.setColumnStretch(0, 1)
-        top_grid.setColumnStretch(1, 1)
+        directories = QGridLayout()
+        directories.setHorizontalSpacing(12)
+        directories.setVerticalSpacing(14)
+        directories.setColumnStretch(1, 1)
         self.output_edit = QLineEdit(self.export_settings.output_folder, page)
-        self.output_edit.setVisible(False)
-        browse = QPushButton("选择输出文件夹")
-        browse.setObjectName("secondaryButton")
-        browse.clicked.connect(self.choose_output_folder)
-        folder_label = QLabel("输出文件夹")
-        folder_label.setObjectName("exportFieldLabel")
-        folder_column = QWidget()
-        folder_column.setObjectName("exportLayoutGroup")
-        folder_layout = QVBoxLayout(folder_column)
-        folder_layout.setContentsMargins(0, 0, 0, 0)
-        folder_layout.setSpacing(6)
-        folder_layout.addWidget(folder_label)
-        folder_layout.addWidget(browse)
+        self.output_edit.setPlaceholderText("默认使用照片原位置")
+        self.output_edit.setReadOnly(True)
+        self.shared_output_edit = QLineEdit(self.presets.get("shared_output", ""), page)
+        self.shared_output_edit.setPlaceholderText("首次使用请选择共享目录")
+        self.shared_output_edit.setReadOnly(True)
+        for row, (label, field, choose) in enumerate((
+            ("本地目录", self.output_edit, self.choose_output_folder),
+            ("共享目录", self.shared_output_edit, self.choose_shared_folder),
+        )):
+            browse = QPushButton("更改")
+            browse.clicked.connect(choose)
+            field.setMinimumWidth(0)
+            field.setToolTip(field.text())
+            field.textChanged.connect(field.setToolTip)
+            directories.addWidget(QLabel(label), row, 0)
+            directories.addWidget(field, row, 1)
+            directories.addWidget(browse, row, 2)
+        layout.addLayout(directories)
 
-        # 复用 SKU 的固定箭头栏，保持下拉箭头和右侧分割线位置一致。
-        self.format_combo = StyledComboBox(); self.format_combo.setObjectName("exportFormatCombo"); self.format_combo.addItems(["JPG", "PNG", "WEBP"])
-        format_label = QLabel("格式")
-        format_label.setObjectName("exportFieldLabel")
-        format_column = QWidget()
-        format_column.setObjectName("exportLayoutGroup")
-        format_layout = QVBoxLayout(format_column)
-        format_layout.setContentsMargins(0, 0, 0, 0)
-        format_layout.setSpacing(6)
-        format_layout.addWidget(format_label)
-        format_layout.addWidget(self.format_combo)
-        top_grid.addWidget(folder_column, 0, 0)
-        top_grid.addWidget(format_column, 0, 1)
-        layout.addLayout(top_grid)
-
-        output_path_row = QWidget()
-        output_path_row.setObjectName("exportLayoutGroup")
-        output_path_layout = QHBoxLayout(output_path_row)
-        output_path_layout.setContentsMargins(0, 0, 0, 0)
-        output_path_layout.setSpacing(12)
-        output_path_caption = QLabel("输出位置")
-        output_path_caption.setObjectName("outputPathCaption")
-        self.output_path_preview = ElidedPathLabel()
-        self.output_path_preview.setObjectName("outputPathPreview")
-        output_path_layout.addWidget(output_path_caption)
-        output_path_layout.addWidget(self.output_path_preview, 1)
-        self.output_edit.textChanged.connect(self.output_path_preview.setPath)
-        self.output_path_preview.setPath(self.output_edit.text())
-        layout.addWidget(output_path_row)
+        self.format_combo = StyledComboBox()
+        self.format_combo.setObjectName("exportFormatCombo")
+        self.format_combo.addItems(["JPG", "PNG", "WEBP"])
 
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
@@ -1020,6 +1027,7 @@ class MainWindow(QMainWindow):
         self.preserve_resolution_check.toggled.connect(lambda _checked: self._schedule_output_size_estimate())
         self.icc_check.toggled.connect(lambda _checked: self._schedule_output_size_estimate())
         self.exif_check.toggled.connect(lambda _checked: self._schedule_output_size_estimate())
+        form.addRow("格式", self.format_combo)
         form.addRow("JPG/WebP 质量", self.quality_control)
         form.addRow(self.preserve_resolution_check); form.addRow(self.subfolder_check); form.addRow(self.overwrite_check); form.addRow(self.icc_check); form.addRow(self.exif_check)
         layout.addLayout(form)
@@ -1048,111 +1056,56 @@ class MainWindow(QMainWindow):
             self.template_list.setCurrentItem(current_item)
         self._syncing = False
 
-    def _refresh_photo_list(self, cached_only: bool = False) -> None:
-        selected_photo_ids = {
-            item.data(Qt.ItemDataRole.UserRole)
-            for item in self.photo_list.selectedItems()
-            if isinstance(item.data(Qt.ItemDataRole.UserRole), str)
-        }
-        self._syncing_photo_selection = True
-        self.photo_list.blockSignals(True)
-        self.photo_list.clear()
+    def _refresh_photo_list(self) -> None:
+        """项目内容变化时重建底部卡片，编辑中的照片按 ID 保留选择。"""
+        strip = self.size_preview_list
+        selected_ids = {item.data(Qt.ItemDataRole.UserRole) for item in strip.selectedItems()}
+        strip.blockSignals(True)
+        strip.clear()
+        self.current_photo_index = min(max(0, self.current_photo_index), len(self.photos) - 1)
         for photo in self.photos:
-            state, state_key = self._photo_state(photo)
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, photo.id)
-            item.setSizeHint(QSize(0, 64))
-            try:
-                # 左侧图标只能缩放副本，不能破坏中央大预览使用的缓存。
-                source = self.thumbnail_cache.get(photo.path) if cached_only else self._thumbnail(photo.path)
-                thumb = source.copy() if source is not None else None
-                if thumb is not None:
-                    thumb.thumbnail((42, 42))
-            except Exception:
-                thumb = None
-            self.photo_list.addItem(item)
-            content = QWidget()
-            content.setObjectName("photoListItem")
-            content_layout = QHBoxLayout(content)
-            content_layout.setContentsMargins(8, 6, 8, 6)
-            content_layout.setSpacing(10)
-            thumbnail = QLabel()
-            thumbnail.setObjectName("photoThumbnail")
-            thumbnail.setFixedSize(42, 42)
-            thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            if thumb is not None:
-                thumbnail.setPixmap(pil_to_pixmap(thumb))
-            text_column = QVBoxLayout()
-            text_column.setContentsMargins(0, 0, 0, 0)
-            text_column.setSpacing(2)
-            filename = QLabel(photo.filename)
-            filename.setObjectName("photoFilename")
-            filename.setToolTip(photo.filename)
-            filename.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            state_label = QLabel(state)
-            state_label.setObjectName("photoState")
-            state_label.setProperty("photoState", state_key)
-            delete_button = QToolButton()
-            delete_button.setObjectName("photoDeleteButton")
-            delete_button.setIcon(QIcon(str(_resource_path("resources/trash.svg"))))
-            delete_button.setIconSize(QSize(14, 14))
-            delete_button.setFixedSize(24, 24)
-            delete_button.setCursor(Qt.CursorShape.PointingHandCursor)
-            delete_button.setAccessibleName(f"移除图片：{photo.filename}")
-            delete_button.setToolTip("从列表移除此图片（不删除原文件，可撤销）")
-            delete_button.clicked.connect(lambda _checked=False, photo_id=photo.id: self.delete_photo(photo_id))
-            state_row = QHBoxLayout()
-            state_row.setContentsMargins(0, 0, 0, 0)
-            state_row.setSpacing(4)
-            state_row.addWidget(state_label, 1)
-            state_row.addWidget(delete_button)
-            text_column.addWidget(filename)
-            text_column.addLayout(state_row)
-            content_layout.addWidget(thumbnail)
-            content_layout.addLayout(text_column, 1)
-            self.photo_list.setItemWidget(item, content)
+            strip.addItem(item)
+            item.setSelected(photo.id in selected_ids)
         if self.photos:
-            self.current_photo_index = min(max(0, self.current_photo_index), len(self.photos) - 1)
-            for row, photo in enumerate(self.photos):
-                self.photo_list.item(row).setSelected(photo.id in selected_photo_ids)
-            if not self.photo_list.selectedItems():
-                self.photo_list.item(self.current_photo_index).setSelected(True)
-            current_index = self.photo_list.model().index(self.current_photo_index, 0)
-            self.photo_list.selectionModel().setCurrentIndex(current_index, QItemSelectionModel.SelectionFlag.NoUpdate)
-        else:
-            self.current_photo_index = -1
-        self.photo_list.blockSignals(False)
-        self._syncing_photo_selection = False
-        self._on_photo_list_selection_changed()
+            current = strip.item(self.current_photo_index)
+            if not strip.selectedItems():
+                current.setSelected(True)
+            strip.setCurrentItem(current, QItemSelectionModel.SelectionFlag.NoUpdate)
+        strip.blockSignals(False)
+        self._refresh_photo_statuses()
+        self._update_export_selected_button()
 
     @staticmethod
-    def _photo_state(photo: PhotoItem) -> tuple[str, str]:
+    def _photo_state(photo: PhotoItem) -> str:
         """仅从既有编辑数据推导列表状态，不写入或改变图片处理逻辑。"""
         if getattr(photo, "exported", False):
-            return "已导出", "exported"
+            return "已导出"
         adjusted_crop = any(
             crop.zoom != 1.0 or crop.offset_x != 0.0 or crop.offset_y != 0.0
             for crop in photo.crop_by_template.values()
         )
         adjusted_watermark = any(watermark.enabled for watermark in photo.watermark_by_template.values())
-        return ("已调整", "adjusted") if adjusted_crop or adjusted_watermark else ("待处理", "pending")
+        return "已调整" if photo.rotation or adjusted_crop or adjusted_watermark else "待处理"
 
     def _refresh_photo_statuses(self) -> None:
         """轻量刷新状态文字，避免重建列表造成当前选中项跳动。"""
         for row, photo in enumerate(self.photos):
-            content = self.photo_list.itemWidget(self.photo_list.item(row))
-            state_label = content.findChild(QLabel, "photoState") if content else None
-            if state_label:
-                state, state_key = self._photo_state(photo)
-                state_label.setText(state)
-                state_label.setProperty("photoState", state_key)
-                state_label.style().unpolish(state_label)
-                state_label.style().polish(state_label)
+            item = self.size_preview_list.item(row)
+            if item:
+                state = self._photo_state(photo)
+                item.setToolTip(f"{photo.filename} · {state}\n{photo.path}")
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{photo.filename}，{state}")
 
     def _thumbnail(self, path: str) -> Image.Image:
         if path not in self.thumbnail_cache:
             self.thumbnail_cache[path] = load_thumbnail(path)
         return self.thumbnail_cache[path]
+
+    def _photo_thumbnail(self, photo: PhotoItem, *, cached_only: bool = False) -> Optional[Image.Image]:
+        source = self.thumbnail_cache.get(photo.path) if cached_only else self._thumbnail(photo.path)
+        return rotate_photo(source, photo.rotation) if source is not None else None
 
     def _refresh_all(self) -> None:
         self._refresh_canvas()
@@ -1161,20 +1114,25 @@ class MainWindow(QMainWindow):
         self._refresh_size_previews()
         self._update_naming_rule_preview()
 
+    def _clear_canvas(self) -> None:
+        self._size_estimate_request += 1
+        self._estimated_output_bytes = None
+        self._size_estimate_timer.stop()
+        self._editing_status_widget.hide()
+        self.canvas.set_content(None, SizeTemplate("empty", "", 1, 1), CropSettings(), "", WatermarkSettings())
+
     def _refresh_canvas(self) -> None:
         photo = self.current_photo()
         if not photo:
-            self._size_estimate_request += 1
-            self._estimated_output_bytes = None
-            self._size_estimate_timer.stop()
-            self.canvas.set_content(None, SizeTemplate("empty", "", 1, 1), CropSettings(), "", WatermarkSettings())
+            self._clear_canvas()
             return
         try:
             template = self.current_template()
-            self.canvas.set_content(self._thumbnail(photo.path), template, photo.crop(template.id), self.watermark_path, photo.watermark(template.id), (photo.id, template.id), photo.path)
+            self.canvas.set_content(self._photo_thumbnail(photo), template, photo.crop(template.id), self.watermark_path, photo.watermark(template.id), (photo.id, template.id, photo.rotation), photo.path, photo.rotation)
             self._show_editing_status()
             self._schedule_output_size_estimate()
         except Exception as error:
+            self._clear_canvas()
             self._error("无法读取图片", str(error))
 
     @staticmethod
@@ -1232,6 +1190,7 @@ class MainWindow(QMainWindow):
             self.watermark_path,
             copy.deepcopy(photo.watermark(template.id)),
             settings,
+            photo.rotation,
         )
         worker.estimated.connect(self._on_output_size_estimated)
         worker.failed.connect(self._on_output_size_estimate_failed)
@@ -1258,53 +1217,33 @@ class MainWindow(QMainWindow):
     def _refresh_size_previews(self) -> None:
         if self._size_preview_refresh_timer.isActive():
             self._size_preview_refresh_timer.stop()
-        scroll_value = self.size_preview_list.horizontalScrollBar().value()
         self._refresh_size_preview_selector()
-        selected_rows = {item.row() for item in self.photo_list.selectedIndexes()}
-        self._syncing_photo_selection = True
-        self.size_preview_list.blockSignals(True)
-        self.size_preview_list.clear()
-        if not self.photos:
-            self.size_preview_list.blockSignals(False)
-            self._syncing_photo_selection = False
+        if self.size_preview_list.count() != len(self.photos):
+            self._refresh_photo_list()
+        for row, photo in enumerate(self.photos):
+            self._update_size_preview_icon(row, photo)
+        self._refresh_photo_statuses()
+
+    def _update_size_preview_icon(self, row: int, photo: PhotoItem) -> None:
+        item = self.size_preview_list.item(row)
+        if item is None:
             return
         try:
+            source = self._photo_thumbnail(photo, cached_only=self.startup_worker is not None)
+            if source is None:
+                return
             template = self.current_template()
-            for index, photo in enumerate(self.photos):
-                source = self._thumbnail(photo.path)
-                size = output_size(source.size, template)
-                aspect = size[0] / size[1]
-                preview = source.crop(crop_box(source.size, aspect, photo.crop(template.id))).copy()
-                # 缩略图仅用于界面展示，先缩小再叠加水印即可保持最终效果的相对
-                # 尺寸和位置，避免在 2K 预览图上反复进行昂贵的水印合成。
-                preview.thumbnail((132, 100), Image.Resampling.LANCZOS)
-                # 缩略图同样叠加当前尺寸水印，便于识别最终交付效果。
-                preview = paste_watermark(preview, self.watermark_path, photo.watermark(template.id))
-                preview.thumbnail((66, 50), Image.Resampling.LANCZOS)
-                # 为 Selected 模式显式复用原始缩略图，避免 Qt 使用系统蓝色
-                # selection tint 生成选中态图标；蓝色外框是唯一的选中视觉。
-                preview_pixmap = pil_to_pixmap(preview)
-                preview_icon = QIcon()
-                for mode in (QIcon.Mode.Normal, QIcon.Mode.Active, QIcon.Mode.Selected):
-                    preview_icon.addPixmap(preview_pixmap, mode)
-                item = QListWidgetItem(preview_icon, "")
-                item.setData(Qt.ItemDataRole.UserRole, index)
-                item.setToolTip(photo.filename)
-                self.size_preview_list.addItem(item)
-                if index in selected_rows:
-                    item.setSelected(True)
-        except Exception:
-            self.size_preview_list.clear()
-            self.size_preview_list.blockSignals(False)
-            self._syncing_photo_selection = False
-            return
-        if 0 <= self.current_photo_index < self.size_preview_list.count():
-            current_index = self.size_preview_list.model().index(self.current_photo_index, 0)
-            self.size_preview_list.selectionModel().setCurrentIndex(current_index, QItemSelectionModel.SelectionFlag.NoUpdate)
-        self.size_preview_list.blockSignals(False)
-        self._syncing_photo_selection = False
-        # clear()/重建列表会将滚动条复位；等待 Qt 更新范围后恢复用户原位置。
-        QTimer.singleShot(0, lambda value=scroll_value: self._restore_size_preview_scroll(value))
+            width, height = output_size(source.size, template)
+            preview = source.crop(crop_box(source.size, width / height, photo.crop(template.id)))
+            preview.thumbnail((132, 100), Image.Resampling.LANCZOS)
+            preview = paste_watermark(preview, self.watermark_path, photo.watermark(template.id))
+            preview.thumbnail((66, 50), Image.Resampling.LANCZOS)
+            item.setIcon(photo_icon(pil_to_pixmap(preview)))
+        except (OSError, ValueError):
+            item.setIcon(QIcon())
+        # 图标替换占位项或改变宽高比后，Qt 的命中范围仍可能是旧尺寸。
+        # 延迟布局会合并同一批更新，避免每张照片都重排整个列表。
+        self.size_preview_list.scheduleDelayedItemsLayout()
 
     def _refresh_size_preview_selector(self) -> None:
         """刷新尺寸下拉框，不触发任何图片读取。"""
@@ -1314,7 +1253,7 @@ class MainWindow(QMainWindow):
         preview_templates = [
             template
             for template in self.templates
-            if template.id == "original" or template.selected
+            if template.id in ("original", self.current_template_id) or template.selected
         ]
         for index, template in enumerate(preview_templates):
             self.size_preview_selector.addItem(template.display_name, template.id)
@@ -1323,18 +1262,18 @@ class MainWindow(QMainWindow):
         self.size_preview_selector.setCurrentIndex(current_index)
         self.size_preview_selector.blockSignals(False)
 
-    def _restore_size_preview_scroll(self, value: int) -> None:
-        bar = self.size_preview_list.horizontalScrollBar()
-        bar.setValue(max(bar.minimum(), min(value, bar.maximum())))
-
     def _on_photo_changed(self, row: int) -> None:
         if row >= 0:
             self.current_photo_index = row
             photo = self.current_photo()
             if self.startup_worker and photo and photo.path not in self.thumbnail_cache:
+                self._clear_canvas()
                 self.statusBar().showMessage(f"正在后台加载：{photo.filename}")
-                return
-            self._refresh_all()
+            else:
+                self._refresh_canvas()
+            self._sync_crop_controls()
+            self._sync_watermark_controls()
+            self._update_naming_rule_preview()
 
     def set_current_template(self, template_id: str) -> None:
         if template_id not in [item.id for item in self.templates]:
@@ -1356,57 +1295,10 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _add_select_all_shortcut(list_widget: QListWidget) -> None:
-        """仅在对应列表拥有焦点时响应 Ctrl+A，避免影响其他输入控件。"""
+        """主窗口内 Ctrl+A 全选照片，输入控件仍保留原生文字全选。"""
         shortcut = QShortcut(QKeySequence.StandardKey.SelectAll, list_widget)
-        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         shortcut.activated.connect(list_widget.selectAll)
-
-    @staticmethod
-    def _set_list_selection(list_widget: QListWidget, selected_rows: set[int]) -> None:
-        for row in range(list_widget.count()):
-            list_widget.item(row).setSelected(row in selected_rows)
-
-    def _on_photo_list_selection_changed(self) -> None:
-        """左侧列表是选中状态的权威来源，并同步给底部缩略图。"""
-        self._update_export_selected_button()
-        if self._syncing_photo_selection:
-            return
-        selected_rows = {item.row() for item in self.photo_list.selectedIndexes()}
-        self._syncing_photo_selection = True
-        self.size_preview_list.blockSignals(True)
-        self._set_list_selection(self.size_preview_list, selected_rows)
-        current_row = self.photo_list.currentRow()
-        if 0 <= current_row < self.size_preview_list.count():
-            current_index = self.size_preview_list.model().index(current_row, 0)
-            self.size_preview_list.selectionModel().setCurrentIndex(current_index, QItemSelectionModel.SelectionFlag.NoUpdate)
-        self.size_preview_list.blockSignals(False)
-        self._syncing_photo_selection = False
-
-    def _on_size_preview_selection_changed(self) -> None:
-        """底部缩略图的 Ctrl / Shift 多选同步到左侧与选中导出。"""
-        if self._syncing_photo_selection:
-            return
-        selected_rows = {item.row() for item in self.size_preview_list.selectedIndexes()}
-        self._syncing_photo_selection = True
-        self.photo_list.blockSignals(True)
-        self._set_list_selection(self.photo_list, selected_rows)
-        current_row = self.size_preview_list.currentRow()
-        if 0 <= current_row < self.photo_list.count():
-            current_index = self.photo_list.model().index(current_row, 0)
-            self.photo_list.selectionModel().setCurrentIndex(current_index, QItemSelectionModel.SelectionFlag.NoUpdate)
-        self.photo_list.blockSignals(False)
-        self._syncing_photo_selection = False
-        self._update_export_selected_button()
-
-    def _on_size_preview_photo_clicked(self, item: QListWidgetItem) -> None:
-        """点击底部任意照片预览时保持多选，仅切换当前编辑照片。"""
-        index = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(index, int) and 0 <= index < len(self.photos):
-            self._syncing_photo_selection = True
-            current_index = self.photo_list.model().index(index, 0)
-            self.photo_list.selectionModel().setCurrentIndex(current_index, QItemSelectionModel.SelectionFlag.NoUpdate)
-            self._syncing_photo_selection = False
-            self._on_photo_changed(index)
 
     def _on_template_selected(
         self,
@@ -1436,6 +1328,7 @@ class MainWindow(QMainWindow):
 
     # ---------- 撤销与拖放 ----------
     def _capture_undo_state(self) -> dict[str, object]:
+        self._read_export_controls()
         return {
             "photos": copy.deepcopy(self.photos),
             "templates": copy.deepcopy(self.templates),
@@ -1473,7 +1366,7 @@ class MainWindow(QMainWindow):
             self.current_photo_index = state["current_photo_index"]  # type: ignore[assignment]
             self.current_template_id = state["current_template_id"]  # type: ignore[assignment]
             self.thumbnail_cache.clear()
-            self.quality_control.setValue(self.export_settings.jpg_quality)
+            self._write_export_controls()
             self._refresh_template_list()
             self._refresh_photo_list()
             self._refresh_all()
@@ -1502,6 +1395,7 @@ class MainWindow(QMainWindow):
 
     def _save_last_session(self) -> None:
         try:
+            self.presets["browser_folder"] = self.file_browser.current_folder()
             self.presets["last_session"] = self._session_payload()
             save_presets(self.presets)
         except (OSError, TypeError, ValueError):
@@ -1529,7 +1423,13 @@ class MainWindow(QMainWindow):
             export = data.get("export", {})
             if isinstance(export, dict):
                 self.export_settings = ExportSettings.from_dict(export)
-            self.current_photo_index = int(data.get("current_photo_index", 0)) if self.photos else -1
+            # 前面的源文件丢失时，仍定位到原来编辑的照片，并在刷新控件前处理越界。
+            saved_index = int(data.get("current_photo_index", 0))
+            saved_photo = photos[saved_index] if 0 <= saved_index < len(photos) else None
+            self.current_photo_index = next(
+                (row for row, photo in enumerate(self.photos) if photo is saved_photo),
+                min(max(0, saved_index), len(self.photos) - 1),
+            )
             requested_template = data.get("current_template_id", "original")
             available_templates = {template.id for template in self.templates}
             self.current_template_id = requested_template if requested_template in available_templates else self.templates[0].id
@@ -1557,18 +1457,11 @@ class MainWindow(QMainWindow):
         self.startup_worker.start()
 
     def _on_startup_thumbnail_ready(self, path: str, thumbnail: Image.Image) -> None:
-        """逐张填充缓存和左侧图标；当前照片就绪后立即显示中央画布。"""
+        """恢复的照片逐张显示在底部预览条。"""
         self.thumbnail_cache[path] = thumbnail
         for row, photo in enumerate(self.photos):
-            if photo.path != path:
-                continue
-            content = self.photo_list.itemWidget(self.photo_list.item(row))
-            label = content.findChild(QLabel, "photoThumbnail") if content else None
-            if label:
-                small = thumbnail.copy()
-                small.thumbnail((42, 42))
-                label.setPixmap(pil_to_pixmap(small))
-            break
+            if photo.path == path:
+                self._update_size_preview_icon(row, photo)
         current = self.current_photo()
         if current and current.path == path:
             self._refresh_canvas()
@@ -1591,72 +1484,21 @@ class MainWindow(QMainWindow):
             self.startup_worker.deleteLater()
         self.startup_worker = None
 
-    def _setup_system_tray(self) -> None:
-        if sys.platform not in ("win32", "darwin") or not QSystemTrayIcon.isSystemTrayAvailable():
-            return
-        icon = QIcon(str(_resource_path("resources/imageflow-logo.png")))
-        if icon.isNull():
-            return
-        self._tray_icon = QSystemTrayIcon(icon, self)
-        self._tray_icon.setToolTip("ImageFlow")
-        self._tray_menu = QMenu(self)
-        self._tray_menu.addAction("打开", self._show_from_tray)
-        self._tray_menu.addSeparator()
-        self._tray_menu.addAction("退出", self._quit_from_tray)
-        # Windows 自行定位，避免系统默认的右下展开方式盖住托盘图标。
-        # macOS 保留系统菜单栏的原生菜单定位。
-        if sys.platform != "win32":
-            self._tray_icon.setContextMenu(self._tray_menu)
-        self._tray_icon.activated.connect(self._on_tray_activated)
-        self._tray_icon.show()
-
-    def _show_from_tray(self) -> None:
-        self.showNormal()
+    def activate_main_window(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
         self.raise_()
         self.activateWindow()
 
-    def _on_tray_activated(self, reason) -> None:
-        if sys.platform == "win32" and reason == QSystemTrayIcon.ActivationReason.Context:
-            self._show_tray_menu()
-            return
-        # macOS 菜单栏点击由系统托盘菜单处理；Windows 单击或双击打开窗口。
-        if sys.platform == "win32" and reason in (QSystemTrayIcon.ActivationReason.Trigger,
-                                                    QSystemTrayIcon.ActivationReason.DoubleClick):
-            self._show_from_tray()
-
-    def _show_tray_menu(self) -> None:
-        cursor = QCursor.pos()
-        anchor = self._tray_icon.geometry()
-        # 某些 Windows 托盘折叠面板无法返回图标位置，此时围绕点击点留白。
-        if anchor.isEmpty() or not anchor.adjusted(-16, -16, 16, 16).contains(cursor):
-            anchor = QRect(cursor.x() - 12, cursor.y() - 12, 24, 24)
-        screen = QApplication.screenAt(anchor.center()) or QApplication.primaryScreen()
-        self._tray_menu.ensurePolished()
-        size = self._tray_menu.sizeHint()
-        position = _tray_menu_position(anchor, size, screen.availableGeometry())
-        self._tray_menu.popup(position)
-
-    def _quit_from_tray(self) -> None:
-        self._exit_requested = True
-        if not self.close():
-            self._exit_requested = False
-            return
-        QApplication.quit()
-
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
-        if not self._exit_requested and self._tray_icon and self._tray_icon.isVisible():
-            event.ignore()
-            self.hide()
-            return
         if ((self._update_check_worker and self._update_check_worker.isRunning()) or
                 (self._update_download_worker and self._update_download_worker.isRunning())):
-            self._show_from_tray()
             self._info("正在检查更新", "请等待更新检查或下载完成后再关闭。")
             event.ignore()
             return
         if ((self.import_worker and self.import_worker.isRunning()) or
-                (self.worker and self.worker.isRunning())):
-            self._show_from_tray()
+                (self.worker and self.worker.isRunning()) or
+                (self._destination_worker and self._destination_worker.isRunning())):
             self._info("任务进行中", "请等待导入或导出完成，或取消任务后再退出。")
             event.ignore()
             return
@@ -1667,8 +1509,6 @@ class MainWindow(QMainWindow):
         if self._size_estimate_worker and self._size_estimate_worker.isRunning():
             self._size_estimate_worker.wait()
         self._save_last_session()
-        if self._tray_icon:
-            self._tray_icon.hide()
         super().closeEvent(event)
 
     def check_for_updates(self) -> None:
@@ -1722,10 +1562,12 @@ class MainWindow(QMainWindow):
     def _on_update_downloaded(self, path: str) -> None:
         self._update_progress.close()
         if ((self.import_worker and self.import_worker.isRunning()) or
-                (self.worker and self.worker.isRunning())):
+                (self.worker and self.worker.isRunning()) or
+                (self._destination_worker and self._destination_worker.isRunning())):
             self._error("无法启动更新", "请等待导入或导出完成后再检查更新。")
             return
         try:
+            self.presets["browser_folder"] = self.file_browser.current_folder()
             self.presets["last_session"] = self._session_payload()
             save_presets(self.presets)
             delta = Path(path).suffix.lower() == '.json'
@@ -1744,7 +1586,6 @@ class MainWindow(QMainWindow):
         self._update_download_worker.wait()
         if self._update_check_worker:
             self._update_check_worker.wait()
-        self._exit_requested = True
         self.close()
 
     def dragEnterEvent(self, event) -> None:  # type: ignore[no-untyped-def]
@@ -1769,12 +1610,24 @@ class MainWindow(QMainWindow):
             event.ignore()
 
     # ---------- 图片与尺寸 ----------
+    def _update_photo_navigation_shortcuts(self, _old=None, focus=None) -> None:  # type: ignore[no-untyped-def]
+        """输入控件和文件浏览器保留方向键原行为，其余区域用于切换照片。"""
+        if focus is None:
+            focus = QApplication.focusWidget()
+        disabled = bool(focus) and (
+            isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox, QAbstractSlider))
+            or focus is self.file_browser
+            or self.file_browser.isAncestorOf(focus)
+        )
+        for shortcut in self._photo_navigation_shortcuts:
+            shortcut.setEnabled(not disabled)
+
     def eventFilter(self, watched, event) -> bool:  # type: ignore[no-untyped-def]
         if (
             event.type() == QEvent.Type.MouseButtonDblClick
-            and watched in (self.photo_list.viewport(), self.canvas)
+            and watched in (self.file_browser, self.size_preview_list.viewport(), self.canvas)
             and event.button() == Qt.MouseButton.LeftButton
-            and not self.photos
+            and (watched is self.file_browser or not self.photos)
         ):
             # 导入或恢复任务尚未完成时，不重复打开文件选择框。
             if not any(worker and worker.isRunning() for worker in (self.import_worker, self.startup_worker)):
@@ -1783,16 +1636,21 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def import_photos(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "选择修图成片", "", IMAGE_FILTER)
-        self._import_photo_paths(paths)
+        if self.import_worker is not None:
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择修图成片", self.file_browser.current_folder(), IMAGE_FILTER)
+        if paths:
+            self._import_photo_paths(paths)
 
     def _import_photo_paths(self, paths: list[str]) -> None:
-        existing_paths = {item.path for item in self.photos}
+        if self.import_worker is not None:
+            return
+        existing_paths = {path_key(item.path) for item in self.photos}
         new_paths: list[str] = []
         for path in paths:
-            if path and path not in existing_paths:
+            if path and path_key(path) not in existing_paths:
                 new_paths.append(path)
-                existing_paths.add(path)
+                existing_paths.add(path_key(path))
         if not new_paths:
             if paths:
                 self._info("没有导入新图片", "所选图片已在当前任务中。")
@@ -1819,6 +1677,9 @@ class MainWindow(QMainWindow):
 
     def _finish_import(self, result: ImportResult, was_cancelled: bool = False) -> None:
         self.import_progress.close()
+        # completed/cancelled 信号可能早于 QThread.run 返回，避免销毁仍在运行的线程。
+        if self.import_worker:
+            self.import_worker.wait()
         self.import_worker = None
         added = len(result.thumbnails)
         if added:
@@ -1840,6 +1701,8 @@ class MainWindow(QMainWindow):
                 self.photos.append(photo)
                 self.thumbnail_cache[path] = thumbnail
             self._refresh_photo_list()
+            self.size_preview_list.setCurrentRow(self.current_photo_index, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            self.size_preview_list.scrollToItem(self.size_preview_list.currentItem())
             self._refresh_all()
         if result.failed_paths:
             filenames = "、".join(Path(path).name for path in result.failed_paths[:3])
@@ -1859,12 +1722,8 @@ class MainWindow(QMainWindow):
 
 
     def delete_selected_photos(self) -> None:
-        photo_ids = {item.data(Qt.ItemDataRole.UserRole) for item in self.photo_list.selectedItems()}
+        photo_ids = {item.data(Qt.ItemDataRole.UserRole) for item in self.size_preview_list.selectedItems()}
         self._delete_photos(photo_ids)
-
-    def delete_photo(self, photo_id: str) -> None:
-        """卡片上的快捷删除只移除该图片，不影响其他多选项。"""
-        self._delete_photos({photo_id})
 
     def _delete_photos(self, photo_ids: set[str]) -> None:
         rows = [row for row, photo in enumerate(self.photos) if photo.id in photo_ids]
@@ -1887,18 +1746,35 @@ class MainWindow(QMainWindow):
 
     def previous_photo(self) -> None:
         if self.photos:
-            self.photo_list.setCurrentRow((self.current_photo_index - 1) % len(self.photos))
+            self.size_preview_list.setCurrentRow((self.current_photo_index - 1) % len(self.photos))
+            self.size_preview_list.scrollToItem(self.size_preview_list.currentItem())
 
     def next_photo(self) -> None:
         if self.photos:
-            self.photo_list.setCurrentRow((self.current_photo_index + 1) % len(self.photos))
+            self.size_preview_list.setCurrentRow((self.current_photo_index + 1) % len(self.photos))
+            self.size_preview_list.scrollToItem(self.size_preview_list.currentItem())
+
+    def rotate_current_photo(self, angle: int) -> None:
+        """旋转当前照片，所有尺寸共用方向，原始文件保持不变。"""
+        photo = self.current_photo()
+        if photo is None:
+            return
+        self._push_undo_state()
+        photo.rotation = (photo.rotation + angle) % 360
+        for crop in photo.crop_by_template.values():
+            if angle > 0:
+                crop.offset_x, crop.offset_y = -crop.offset_y, crop.offset_x
+            else:
+                crop.offset_x, crop.offset_y = crop.offset_y, -crop.offset_x
+        self._refresh_all()
+        self._refresh_photo_statuses()
 
     def add_custom_template(self) -> None:
         dialog = CustomSizeDialog("新增自定义尺寸", parent=self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         name, width, height = dialog.values()
-        template = SizeTemplate(f"custom_{len(self.templates)}_{width}x{height}", f"{name}（{width}×{height}）", width, height, True, False)
+        template = SizeTemplate(f"custom_{uuid4().hex}", f"{name}（{width}×{height}）", width, height, True, False)
         self._push_undo_state()
         self.templates.append(template); self.current_template_id = template.id; self._refresh_template_list(); self._refresh_all()
 
@@ -1939,8 +1815,8 @@ class MainWindow(QMainWindow):
 
     def _sync_crop_controls(self) -> None:
         photo = self.current_photo()
-        for button in self._photo_navigation_buttons:
-            button.setEnabled(len(self.photos) > 1)
+        for button in self._photo_rotation_buttons:
+            button.setEnabled(photo is not None)
         self._syncing = True
         editing_enabled = photo is not None and not self.canvas.is_result_preview()
         self.restore_composition_preview_button.setEnabled(photo is not None)
@@ -2168,14 +2044,14 @@ class MainWindow(QMainWindow):
         """有照片时预览裁剪结果；空列表时允许在示例画布上编辑水印。"""
         photo = self.current_photo()
         dialog = WatermarkEditorDialog(
-            self._thumbnail(photo.path).copy() if photo else None,
+            self._photo_thumbnail(photo).copy() if photo else None,
             self.current_template(),
             photo.crop(self.current_template_id) if photo else CropSettings(),
             self.watermark_path,
             self._current_watermark(),
             self.presets.get("watermarks", {}),
             self.active_watermark_preset,
-            [(self._thumbnail(item.path).copy(), item.crop(self.current_template_id)) for item in self.photos],
+            [(self._photo_thumbnail(item).copy(), item.crop(self.current_template_id)) for item in self.photos],
             self.current_photo_index,
             self,
         )
@@ -2223,7 +2099,7 @@ class MainWindow(QMainWindow):
             return
         try:
             dialog = CropPreviewDialog(
-                self._thumbnail(photo.path).copy(),
+                self._photo_thumbnail(photo).copy(),
                 self.current_template(),
                 copy.deepcopy(photo.crop(self.current_template_id)),
                 self.watermark_path,
@@ -2267,45 +2143,65 @@ class MainWindow(QMainWindow):
         path = QFileDialog.getExistingDirectory(self, "选择输出文件夹", self.output_edit.text() or str(Path.home()))
         if path: self.output_edit.setText(path)
 
+    def choose_shared_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "选择共享根目录", self.shared_output_edit.text())
+        if path:
+            self.shared_output_edit.setText(path)
+            self.export_settings.shared_folder = path
+            self.presets["shared_output"] = path
+            save_presets(self.presets)
+
     def _read_export_controls(self) -> None:
         s = self.export_settings
         s.output_folder = self.output_edit.text().strip(); s.image_format = self.format_combo.currentText(); s.jpg_quality = round(self.quality_control.value())
+        s.shared_folder = self.shared_output_edit.text().strip()
+        s.shared_export = False
         s.preserve_source_resolution = self.preserve_resolution_check.isChecked(); s.subfolders = self.subfolder_check.isChecked(); s.overwrite = self.overwrite_check.isChecked(); s.keep_icc = self.icc_check.isChecked(); s.keep_exif = self.exif_check.isChecked()
         s.brand = self.brand_edit.text().strip(); s.product = self.sku_combo.currentText().strip(); s.color = self.color_combo.currentText().strip(); s.date = self.date_edit.text().strip(); s.start_sequence = self.sequence_spin.value(); s.replace_original_name = self.replace_original_name_check.isChecked(); s.naming_pattern = "{brand} {product} {color} {date} {sequence} {original}"
 
     def _write_export_controls(self) -> None:
-        s = self.export_settings
+        s = copy.deepcopy(self.export_settings)
         self.output_edit.setText(s.output_folder); self.format_combo.setCurrentText(s.image_format); self.quality_control.setValue(s.jpg_quality); self.preserve_resolution_check.setChecked(s.preserve_source_resolution); self.subfolder_check.setChecked(s.subfolders); self.overwrite_check.setChecked(s.overwrite); self.icc_check.setChecked(s.keep_icc); self.exif_check.setChecked(s.keep_exif)
+        self.shared_output_edit.setText(self.presets.get("shared_output", s.shared_folder))
         self.brand_edit.setText(s.brand); self.date_edit.setText(s.date)
         sku_index = self.sku_combo.findText(s.product)
         self.sku_combo.setCurrentIndex(sku_index if sku_index >= 0 else -1)
+        if sku_index < 0:
+            self.sku_combo.setEditText(s.product)
         self._on_sku_changed(self.sku_combo.currentText())
         color_index = self.color_combo.findText(s.color)
         self.color_combo.setCurrentIndex(color_index if color_index >= 0 else -1)
+        if color_index < 0:
+            self.color_combo.setEditText(s.color)
         self.sequence_spin.setValue(s.start_sequence)
         self.replace_original_name_check.setChecked(s.replace_original_name)
         self._update_naming_rule_preview()
 
     def _selected_photos_for_export(self) -> list[PhotoItem]:
         """按列表顺序返回当前多选照片，保证序号与导出顺序稳定。"""
-        rows = sorted({item.row() for item in self.photo_list.selectedIndexes()})
+        rows = sorted({item.row() for item in self.size_preview_list.selectedIndexes()})
         return [self.photos[row] for row in rows if 0 <= row < len(self.photos)]
 
     def _update_export_selected_button(self) -> None:
         if not hasattr(self, "export_selected_button"):
             return
-        count = len(self._selected_photos_for_export()) if hasattr(self, "photo_list") else 0
+        count = len(self.size_preview_list.selectedIndexes())
+        self.file_browser.delete_button.setEnabled(count > 0)
         self.export_selected_button.setEnabled(count > 0)
         self.export_selected_button.setText("导出选中照片" if count == 0 else f"导出选中照片（{count}）")
 
-    def start_export_selected(self) -> None:
+    def start_export_selected(self, *, shared: bool = False) -> None:
         selected_photos = self._selected_photos_for_export()
         if not selected_photos:
-            self._info("未选择照片", "请在左侧列表选择一张或多张照片后再导出。")
+            self._info("未选择照片", "请在底部预览条选择一张或多张照片后再导出。")
             return
-        self.start_export(selected_photos)
+        self.start_export(selected_photos, shared=shared)
 
-    def start_export(self, photos_to_export: Optional[list[PhotoItem]] = None) -> None:
+    def start_export(self, photos_to_export: Optional[list[PhotoItem]] = None, *, shared: bool = False) -> None:
+        if self._pending_shared_export is not None or any(
+            worker and worker.isRunning() for worker in (self.worker, self._destination_worker)
+        ):
+            return self._info("任务进行中", "请等待当前导出任务完成。")
         photos = self.photos if photos_to_export is None else photos_to_export
         if not photos:
             return self._info("没有可导出的照片", "请先导入一张或多张修图成片。")
@@ -2313,12 +2209,50 @@ class MainWindow(QMainWindow):
         if not selected:
             return self._info("未选择尺寸", "请在“尺寸设置”中勾选至少一个尺寸。")
         self._read_export_controls()
-        if not self.export_settings.output_folder:
-            self.choose_output_folder(); self._read_export_controls()
-        if not self.export_settings.output_folder:
+        if shared and not self.shared_output_edit.text():
+            self.choose_shared_folder()
+            self._read_export_controls()
+            if not self.shared_output_edit.text():
+                return
+        if not shared and not self.export_settings.output_folder:
+            self.output_edit.setText(str(Path(photos[0].path).resolve().parent))
+            self._read_export_controls()
+        job_settings = copy.deepcopy(self.export_settings)
+        job_settings.shared_export = shared
+        if shared:
+            job_settings.subfolders = True
+            self._pending_shared_export = (list(photos), selected, job_settings)
+            self._destination_worker = SharedDestinationWorker(job_settings.shared_folder, job_settings.product)
+            self.destination_progress = QProgressDialog("正在检查共享目录……", "取消", 0, 0, self)
+            self.destination_progress.setWindowModality(Qt.WindowModality.WindowModal)
+            self.destination_progress.canceled.connect(lambda: setattr(self, "_pending_shared_export", None))
+            self._destination_worker.ready.connect(self._on_shared_destination)
+            self._destination_worker.failed.connect(self._on_shared_destination_failed)
+            self.destination_progress.show()
+            self._destination_worker.start()
             return
-        sequence_start = self.export_settings.start_sequence or 1
-        if self.export_settings.replace_original_name:
+        self._confirm_export(photos, selected, job_settings)
+
+    def _on_shared_destination(self, folder: str) -> None:
+        pending = self._pending_shared_export
+        self._pending_shared_export = None
+        self.destination_progress.close()
+        if pending is None:
+            return
+        photos, selected, settings = pending
+        settings.output_folder = folder
+        self._confirm_export(photos, selected, settings)
+
+    def _on_shared_destination_failed(self, error: str) -> None:
+        pending = self._pending_shared_export
+        self._pending_shared_export = None
+        self.destination_progress.close()
+        if pending is not None:
+            self._error("无法访问共享目录", error)
+
+    def _confirm_export(self, photos, selected, job_settings: ExportSettings) -> None:
+        sequence_start = job_settings.start_sequence or 1
+        if job_settings.replace_original_name:
             # 原名称不参与文件名时，每个导出任务都使用不同的连续序号。
             jobs = [
                 ExportJob(photo, template, sequence_start + index)
@@ -2328,13 +2262,21 @@ class MainWindow(QMainWindow):
             ]
         else:
             jobs = [ExportJob(photo, template, sequence_start + photo_index) for photo_index, photo in enumerate(photos) for template in selected]
-        preview = "\n".join(build_filename(self.export_settings, job.template, job.sequence, job.photo.filename) + "." + self.export_settings.image_format.lower() for job in jobs[:6])
-        if len(jobs) > 6: preview += "\n……"
-        answer = QMessageBox.question(self, "确认导出", f"将导出 {len(jobs)} 个文件（共 {len(photos)} 张照片）。\n\n文件名预览：\n{preview}\n\n是否开始？")
-        if answer != QMessageBox.StandardButton.Yes: return
+        preview = "\n".join(build_filename(job_settings, job.template, job.sequence, job.photo.filename) + "." + job_settings.image_format.lower() for job in jobs[:3])
+        if len(jobs) > 3:
+            preview += f"\n……（另有 {len(jobs) - 3} 个文件）"
+        dialog = SharedExportDialog(
+            job_settings.output_folder,
+            Path(job_settings.output_folder) != Path(job_settings.shared_folder),
+            job_settings.product, len(photos), len(jobs), preview, self,
+            shared=job_settings.shared_export, subfolders=job_settings.subfolders,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        job_settings.output_folder = dialog.output_folder
         self.presets["last_output"] = self.export_settings.output_folder; save_presets(self.presets)
         self._exporting_photos = list(photos)
-        self.worker = ExportWorker(jobs, self.watermark_path, copy.deepcopy(self.export_settings),
+        self.worker = ExportWorker(jobs, self.watermark_path, job_settings,
                                    source_paths=[photo.path for photo in self.photos])
         self.progress = QProgressDialog("正在准备导出……", "取消导出", 0, len(jobs), self)
         self.progress.setWindowTitle("批量导出")
@@ -2357,8 +2299,12 @@ class MainWindow(QMainWindow):
         for photo in self._exporting_photos:
             setattr(photo, "exported", True)
         self._exporting_photos = []
-        self._refresh_photo_list()
-        result = QMessageBox.question(self, "导出完成", f"全部文件已导出至：\n{folder}\n\n是否打开输出文件夹？")
+        self._refresh_photo_statuses()
+        copy_note = ""
+        if self.worker and self.worker.settings.shared_export:
+            QApplication.clipboard().setText(folder)
+            copy_note = "文件夹路径已复制。"
+        result = QMessageBox.question(self, "导出完成", f"全部文件已导出至：\n{folder}\n\n{copy_note}是否打开输出文件夹？")
         if result == QMessageBox.StandardButton.Yes:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(folder).resolve())))
 
@@ -2400,20 +2346,6 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, title, message)
 
 
-def _tray_menu_position(anchor: QRect, size: QSize, available: QRect) -> QPoint:
-    """优先在图标左上方展开，边缘空间不足时翻转并限制在当前屏幕。"""
-    gap = 8
-    x = anchor.left() - gap - size.width()
-    y = anchor.top() - gap - size.height()
-    if x < available.left():
-        x = anchor.right() + gap + 1
-    if y < available.top():
-        y = anchor.bottom() + gap + 1
-    x = max(available.left(), min(x, available.right() - size.width() + 1))
-    y = max(available.top(), min(y, available.bottom() - size.height() + 1))
-    return QPoint(x, y)
-
-
 def _resource_path(relative_path: str) -> Path:
     base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     return base_dir / relative_path
@@ -2433,7 +2365,11 @@ def _load_stylesheet() -> str:
 
 
 def main() -> int:
+    # Qt5 / PySide2 在解释器退出时销毁 QApplication 子类可能崩溃。
     app = QApplication(sys.argv)
+    tooltip_filter = ThumbnailToolTipFilter(app)
+    app.installEventFilter(tooltip_filter)
+    app.setQuitOnLastWindowClosed(True)
     app.setApplicationName("ImageFlow")
     app.setOrganizationName("ImageFlow")
     try:
@@ -2448,7 +2384,7 @@ def main() -> int:
     app.setStyle("Fusion")
     app.setStyleSheet(_load_stylesheet())
     window = MainWindow()
-    instance.activation_requested.connect(window._show_from_tray)
+    instance.activation_requested.connect(window.activate_main_window)
     window.show()
     return app.exec()
 

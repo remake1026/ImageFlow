@@ -4,8 +4,11 @@ from __future__ import annotations
 from math import sqrt
 from pathlib import Path
 
+from PIL import Image
 from app.qt.QtCore import QObject, QSize, QThread, Qt, Signal
-from app.qt.QtGui import QImage, QImageReader
+from app.qt.QtGui import QImage, QImageReader, QTransform
+
+from .image_processor import pil_to_qimage, read_preview_pixels
 
 # 只保留一张 32 位预览图，常驻像素缓存最多约 128 MiB。
 # 解码器和格式转换仍可能临时使用额外内存。
@@ -19,6 +22,14 @@ def source_key(path: str) -> tuple[str, int, int]:
 
 
 def load_detail_image(path: str, max_pixels: int = MAX_DETAIL_PIXELS) -> QImage:
+    # 带 ICC 的照片沿用缩略图的色彩转换，放大切换解码器时颜色保持一致。
+    with Image.open(path) as source:
+        if source.info.get("icc_profile"):
+            scale = min(1.0, sqrt(max_pixels / (source.width * source.height)))
+            bounds = max(1, int(source.width * scale)), max(1, int(source.height * scale))
+            pixels = read_preview_pixels(source, bounds)
+            return pil_to_qimage(pixels).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+
     reader = QImageReader(path)
     reader.setAutoTransform(True)
     size = reader.size()
@@ -63,16 +74,22 @@ class DetailPreviewLoader(QObject):
         self.max_pixels = max_pixels
         self.image = QImage()
         self._source = ""
+        self._rotation = 0
         self._cached_key = None
         self._wanted_key = None
         self._failed_key = None
         self._worker = None
         self._closed = False
 
-    def set_source(self, path: str) -> None:
+    def set_source(self, path: str, rotation: int = 0) -> None:
+        rotation %= 360
         if path == self._source:
+            if rotation != self._rotation and not self.image.isNull():
+                self.image = self.image.transformed(QTransform().rotate(rotation - self._rotation))
+            self._rotation = rotation
             return
         self._source = path
+        self._rotation = rotation
         self.image = QImage()
         self._cached_key = self._wanted_key = self._failed_key = None
         if self._worker:
@@ -123,6 +140,8 @@ class DetailPreviewLoader(QObject):
         if wanted and not worker.isInterruptionRequested():
             if not worker.image.isNull():
                 self.image = worker.image  # QImage 隐式共享，不再创建大尺寸 QPixmap 副本。
+                if self._rotation:
+                    self.image = self.image.transformed(QTransform().rotate(self._rotation))
                 self._cached_key = worker.key
                 self.ready.emit()
             else:

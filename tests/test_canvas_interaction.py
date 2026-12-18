@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 from app.qt.QtCore import QEvent, QPoint, QPointF, Qt
 from app.qt.QtGui import QMouseEvent, QWheelEvent
 from qt_test_support import QTest
-from app.qt.QtWidgets import QApplication
+from app.qt.QtWidgets import QApplication, QToolButton
 
 from app.models import PhotoItem, SizeTemplate
 from main import MainWindow, _load_stylesheet
@@ -45,7 +45,6 @@ class CanvasInteractionTests(unittest.TestCase):
 
     def tearDown(self):
         # Test fixtures must not overwrite the user's saved session.
-        self.window._exit_requested = True
         with patch.object(self.window, '_save_last_session'):
             self.window.close()
         self.window.deleteLater()
@@ -208,6 +207,59 @@ class CanvasInteractionTests(unittest.TestCase):
         self.window._restore_default_composition_preview()
         self.assertEqual(self.window._undo_stack, [])
 
+    def test_toolbar_omits_redundant_import_and_navigation_buttons(self):
+        action_texts = [action.text() for action in self.window._main_toolbar.actions()]
+        self.assertFalse(any('导入' in text for text in action_texts))
+        navigation_buttons = [
+            button for button in self.window._toolbar_crop_group.findChildren(QToolButton)
+            if button.accessibleName() in ('上一张', '下一张')
+        ]
+        self.assertEqual(navigation_buttons, [])
+        self.assertEqual(len(self.window._photo_rotation_buttons), 2)
+
+    def test_arrow_keys_switch_photos_without_editing_crop(self):
+        first_photo = self.window.current_photo()
+        before = copy.deepcopy(first_photo.to_dict())
+        for filename in ('second.png', 'third.png'):
+            photo = PhotoItem(filename)
+            self.window.photos.append(photo)
+            self.window.thumbnail_cache[filename] = Image.new('RGBA', (800, 600), 'white')
+        self.window._refresh_photo_list()
+        self.window._refresh_all()
+        self.canvas.setFocus()
+        self.app.processEvents()
+
+        for expected in (1, 2, 0):
+            QTest.keyClick(self.canvas, Qt.Key.Key_Right)
+            self.assertEqual(self.window.current_photo_index, expected)
+            self.assertEqual(self.window.size_preview_list.currentRow(), expected)
+        QTest.keyClick(self.canvas, Qt.Key.Key_Left)
+        self.assertEqual(self.window.current_photo_index, 2)
+        self.assertEqual(first_photo.to_dict(), before)
+        self.window._size_estimate_timer.stop()
+
+    def test_arrow_keys_keep_text_cursor_behavior(self):
+        self.window.brand_edit.setText('abcd')
+        self.window.brand_edit.setFocus()
+        self.window.brand_edit.setCursorPosition(1)
+        self.app.processEvents()
+
+        QTest.keyClick(self.window.brand_edit, Qt.Key.Key_Right)
+        self.assertEqual(self.window.brand_edit.cursorPosition(), 2)
+        self.assertEqual(self.window.current_photo_index, 0)
+        QTest.keyClick(self.window.brand_edit, Qt.Key.Key_Left)
+        self.assertEqual(self.window.brand_edit.cursorPosition(), 1)
+        self.assertEqual(self.window.current_photo_index, 0)
+
+    def test_shift_arrow_keys_still_nudge_crop(self):
+        crop = self.window.current_photo().crop('1x1')
+        before = crop.offset_x
+        self.canvas.setFocus()
+        QTest.keyClick(self.canvas, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+        self.assertGreater(crop.offset_x, before)
+        self.assertEqual(self.window.current_photo_index, 0)
+        self.window._size_estimate_timer.stop()
+
     def test_normal_wheel_edits_crop_only_in_edit_mode(self):
         self.wheel(Qt.KeyboardModifier.NoModifier)
         self.assertNotEqual(self.before, self.window.current_photo().to_dict())
@@ -215,6 +267,18 @@ class CanvasInteractionTests(unittest.TestCase):
         self.canvas.set_result_preview(True)
         self.wheel(Qt.KeyboardModifier.NoModifier)
         self.assertEqual(current, self.window.current_photo().to_dict())
+
+    def test_horizontal_and_zero_wheel_do_not_shrink_crop(self):
+        self.wheel(Qt.KeyboardModifier.NoModifier, horizontal=True)
+        self.wheel(Qt.KeyboardModifier.NoModifier, delta=0)
+        self.assertEqual(self.before, self.window.current_photo().to_dict())
+        self.assertFalse(self.window._undo_stack)
+
+    def test_vertical_pixel_wheel_uses_scroll_direction(self):
+        self.wheel(Qt.KeyboardModifier.NoModifier, 0, pixel_delta=QPoint(0, 40))
+        self.assertGreater(self.window.current_photo().crop('1x1').zoom, 2.0)
+        self.wheel(Qt.KeyboardModifier.NoModifier, 0, pixel_delta=QPoint(0, -40))
+        self.assertAlmostEqual(self.window.current_photo().crop('1x1').zoom, 2.0)
 
 
 if __name__ == '__main__':

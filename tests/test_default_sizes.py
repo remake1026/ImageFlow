@@ -19,7 +19,6 @@ class DefaultSizeTests(unittest.TestCase):
         self.window.import_progress = Mock()
 
     def tearDown(self):
-        self.window._exit_requested = True
         with patch.object(self.window, "_save_last_session"):
             self.window.close()
         self.window.deleteLater()

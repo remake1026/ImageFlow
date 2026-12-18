@@ -38,6 +38,21 @@ class DataPathTests(unittest.TestCase):
                 for guard in guards:
                     guard.close()
 
+    def test_invalid_preset_file_uses_safe_defaults(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, IMAGEFLOW_DATA_DIR=folder):
+            for payload in (b"[]", b"null", b"{", bytes([255, 128])):
+                Path(folder, "presets.json").write_bytes(payload)
+                self.assertEqual(load_presets()["watermarks"], {})
+
+    def test_failed_preset_save_preserves_old_session(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, IMAGEFLOW_DATA_DIR=folder):
+            save_presets({"last_session": {"photos": []}})
+            with patch.object(Path, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    save_presets({"last_session": {}})
+            self.assertEqual(load_presets(), {"last_session": {"photos": []}})
+            self.assertEqual(list(Path(folder).iterdir()), [Path(folder, "presets.json")])
+
     def test_relative_profile_path_is_rejected(self):
         with patch.dict(os.environ, IMAGEFLOW_DATA_DIR="relative-profile"):
             with self.assertRaises(RuntimeError):

@@ -138,52 +138,11 @@ QLabel#outputPathPreview {
     background: transparent;
 }
 
-QListWidget#photoList, QListWidget#templateList {
+QListWidget#templateList {
     background: transparent;
     border: none;
     outline: none;
 }
-QListWidget#photoList::item {
-    min-height: 64px;
-    margin: 3px 0;
-    padding: 0;
-    border: 1px solid transparent;
-    border-left: 3px solid transparent;
-    border-radius: 10px;
-}
-QListWidget#photoList::item:hover { background: @hover_background@; }
-QListWidget#photoList::item:selected {
-    background: @selection@;
-    border-color: rgba(@accent_rgb@,0.22);
-    border-left: 3px solid @accent@;
-}
-QWidget#photoListItem, QLabel#photoThumbnail, QLabel#photoFilename, QLabel#photoState {
-    background: transparent;
-}
-QLabel#photoThumbnail { background: #0B0B0B; border-radius: 6px; }
-QLabel#photoFilename { color: #F5F5F5; font-size: 13px; font-weight: 500; }
-QLabel#photoState { font-size: 11px; }
-QLabel#photoState[photoState="pending"] { color: #8A8A8A; }
-QLabel#photoState[photoState="adjusted"] { color: #B9B9B9; }
-QLabel#photoState[photoState="exported"] { color: @accent@; }
-QLabel#photoState[photoState="error"] { color: #D65C5C; }
-QToolButton#photoDeleteButton {
-    min-width: 22px;
-    min-height: 22px;
-    max-width: 22px;
-    max-height: 22px;
-    padding: 0;
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 5px;
-}
-QToolButton#photoDeleteButton:hover {
-    background: rgba(214,92,92,0.18);
-    border-color: rgba(214,92,92,0.35);
-}
-QToolButton#photoDeleteButton:pressed { background: rgba(214,92,92,0.30); }
-QToolButton#photoDeleteButton:focus { border-color: @accent@; }
-
 QWidget#anchorSelector { background: transparent; }
 QPushButton#anchorButton {
     min-width: 16px;
@@ -308,6 +267,7 @@ QPushButton#secondaryExportButton {
     border-radius: 10px;
 }
 QPushButton#secondaryExportButton:hover { color: #F5F5F5; background: @hover_background@; }
+QPushButton#secondaryExportButton[footerButton="true"] { min-height: 49px; max-height: 49px; }
 QPushButton#secondaryExportButton:pressed { color: #FFFFFF; background: @accent_pressed@; }
 QPushButton#secondaryButton, QToolButton#secondaryToolButton { color: #D8D8D8; background: #252525; }
 QPushButton#secondaryButton:hover, QToolButton#secondaryToolButton:hover { background: @hover_background@; color: #F5F5F5; }
