@@ -1,7 +1,7 @@
 """Build the Windows wizard from frozen x64 and x86 payloads."""
 from __future__ import annotations
 import argparse
-import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from app.delta_update import sha256
 from app.version import VERSION
 from installer.public_assets import check_payload
 from installer.build_delta import build_delta
@@ -31,6 +32,26 @@ def pe_machine(path: Path) -> int:
         if handle.read(4) != b"PE\0\0":
             raise ValueError(f"Invalid PE signature: {path}")
         return struct.unpack("<H", handle.read(2))[0]
+
+
+def write_update_index(release: Path, version: str, artifacts: list[Path], notes: str) -> Path:
+    """Publish only reviewed names, lengths and hashes, never build paths or user settings."""
+    entries = []
+    for path in artifacts:
+        digest = sha256(path)
+        entries.append({
+            "name": path.name,
+            "size": path.stat().st_size,
+            "digest": "sha256:" + digest,
+            "browser_download_url": f"https://github.com/remake1026/ImageFlow/releases/download/v{version}/{path.name}",
+        })
+    data = {"schema": 1, "tag_name": f"v{version}", "body": notes.strip(), "assets": entries}
+    raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(raw) > 64 * 1024:
+        raise ValueError("Release index exceeds 64 KiB.")
+    path = release / "ImageFlow-update.json"
+    path.write_bytes(raw)
+    return path
 
 
 def main() -> None:
@@ -88,10 +109,12 @@ def main() -> None:
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
         bundle.write(output, output.name)
         bundle.write(ROOT / "installer/README.txt", "README.txt")
+    notes_path = ROOT / "docs" / "releases" / f"v{VERSION}.md"
+    notes = notes_path.read_text(encoding="utf-8") if notes_path.is_file() else f"ImageFlow {VERSION}"
+    index = write_update_index(release, VERSION, [output, *delta_artifacts], notes)
     checksums = []
-    for artifact in (output, archive, *delta_artifacts):
-        with artifact.open("rb") as handle:
-            checksums.append(f"{hashlib.file_digest(handle, 'sha256').hexdigest()}  {artifact.name}")
+    for artifact in (output, archive, *delta_artifacts, index):
+        checksums.append(f"{sha256(artifact)}  {artifact.name}")
     (release / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="ascii")
     print(f"Built {output} ({output.stat().st_size / 1024**2:.1f} MiB)")
 

@@ -35,7 +35,7 @@ ImageFlow 是一款 Windows 桌面应用，将多尺寸裁剪、构图微调、�
 
 ### Windows 一键安装（推荐）
 
-下载 [ImageFlow 1.5.0 通用安装包](https://github.com/remake1026/ImageFlow/releases/download/v1.5.0/ImageFlow-1.5.0-Windows-x86-x64-Setup.exe)，或前往 [最新 Release](https://github.com/remake1026/ImageFlow/releases/latest)。安装包自带全部运行库，无需 Python 或联网安装依赖。
+下载 [ImageFlow 1.5.1 通用安装包](https://github.com/remake1026/ImageFlow/releases/download/v1.5.1/ImageFlow-1.5.1-Windows-x86-x64-Setup.exe)，或前往 [最新 Release](https://github.com/remake1026/ImageFlow/releases/latest)。安装包自带全部运行库，无需 Python 或联网安装依赖。
 
 1. 双击 EXE 打开中文安装向导。
 2. 选择安装目录，默认是 `%LOCALAPPDATA%\Programs\ImageFlow`，也可使用其他磁盘中有写入权限的文件夹。
@@ -71,16 +71,20 @@ py -3.11 main.py
 
 ### 发布和检查更新
 
-源码中已加入 Windows 安装版的“检查更新”功能，入口在“管理后台”右侧。1.5.0 为正式 Windows 发布版本。发现新版本后先校验本地文件，只下载有变化或缺失的文件；无法增量更新（清单不兼容、分段下载不受支持、校验失败等）时自动下载完整安装包。应用增量文件前会备份被替换文件，安装出错先回滚，再自动运行完整安装包。软件会先保存当前任务，退出后由安装程序升级，成功后重新打开。下载需要能访问 GitHub。源码运行或非 Windows 版本不会自动安装；Mac 更新流程尚未完成。
+源码中已加入 Windows 安装版的“检查更新”功能，入口在“管理后台”右侧。从 1.5.1 起，程序直接从 GitHub Releases 读取更新清单，无需 GitHub 匿名 API 额度。检查或下载失败时可以选择在浏览器中打开正式发布页。
+
+如果旧版提示 `403 rate limit exceeded`，请保存项目并退出，下载上方的通用安装包，在原安装目录升级一次。无需卸载。以后继续点击“检查更新”即可。
+
+发现新版本后先校验本地文件，只下载有变化或缺失的文件；无法增量更新（清单不兼容、分段下载不受支持、校验失败等）时自动下载完整安装包。应用增量文件前会备份被替换文件，安装出错先回滚，再自动运行完整安装包。软件会先保存当前任务，退出后由安装程序升级，成功后重新打开。下载需要能访问 GitHub。源码运行或非 Windows 版本不会自动安装；Mac 更新流程尚未完成。
 
 发布新版本时：
 
 1. 修改 `app/version.py` 中的 `VERSION`，并同步调整安装说明和安装验证脚本中的版本号。
 2. 按下方步骤构建并验证 Windows 安装包。
-3. 在 `remake1026/ImageFlow` 的 GitHub Releases 创建正式版本，标签使用例如 `v1.5.0`，填写更新说明，并上传构建出的 `ImageFlow-1.5.0-Windows-x86-x64-Setup.exe`，以及两种架构的 `ImageFlow-<版本>-<架构>-manifest.json` 和 `ImageFlow-<版本>-<架构>-files.bin`。清单和数据包必须与安装器来自同一次构建。版本号和文件名必须一致，不能只提交到仓库的 `releases` 文件夹；草稿和预发布不会被最新正式版本检查采用。
+3. 在 `remake1026/ImageFlow` 的 GitHub Releases 创建正式版本，标签使用例如 `v1.5.1`，填写更新说明，并上传同一次构建生成的 `ImageFlow-update.json`、`SHA256SUMS.txt`、`ImageFlow-Installer.zip`、`ImageFlow-1.5.1-Windows-x86-x64-Setup.exe`，以及两种架构的 `ImageFlow-<版本>-<架构>-manifest.json` 和 `ImageFlow-<版本>-<架构>-files.bin`。清单和数据包必须与安装器来自同一次构建。版本号和文件名必须一致，不能只提交到仓库的 `releases` 文件夹；草稿和预发布不会被最新正式版本检查采用。
 4. 检查 Release 附件已提供 SHA-256 digest，并用已安装的旧版本实际测试检查、下载、更新和重启。
 
-1.3.x 的更新器只支持完整安装包，首次升级到 1.5.0 仍需完整安装；从 1.4.0 开始支持后续版本的增量更新。安装包目前未签名，Windows 可能显示安全提示。
+1.3.x 的更新器只支持完整安装包，首次升级到 1.5.1 仍需完整安装；从 1.4.0 开始支持后续版本的增量更新。安装包目前未签名，Windows 可能显示安全提示。
 
 项目使用 Python、Pillow、PyInstaller 和 [NSIS 3](https://nsis.sourceforge.io/Download)。64 位使用 Python 3.14 + PySide6 / Qt6，32 位使用 Python 3.10.11 + PySide2 / Qt5。Qt6 不提供 Windows x86 版本，因此通过 `app/qt` 兼容层保持两种位数的功能一致。
 
@@ -99,7 +103,7 @@ py -3.14 installer/build_windows.py
 py -3.14 installer/build_windows.py --python-x86 C:\Python310-32\python.exe --makensis "C:\Program Files (x86)\NSIS\makensis.exe"
 ```
 
-输出：`releases/ImageFlow-<版本号>-Windows-x86-x64-Setup.exe`、`ImageFlow-Installer.zip` 和 `SHA256SUMS.txt`。安装器默认创建桌面及开始菜单快捷方式，可取消；支持自定义安装位置、记住更新路径和卸载保留用户文件。静默安装参数见 [安装说明](installer/README.txt)。
+输出：`releases/ImageFlow-<版本号>-Windows-x86-x64-Setup.exe`、`ImageFlow-Installer.zip`、`ImageFlow-update.json`、`SHA256SUMS.txt` 和两种架构的增量文件。安装器默认创建桌面及开始菜单快捷方式，可取消；支持自定义安装位置、记住更新路径和卸载保留用户文件。静默安装参数见 [安装说明](installer/README.txt)。
 
 在没有安装 ImageFlow 的测试账户中验证安装、升级、快捷方式及卸载：
 

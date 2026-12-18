@@ -2,21 +2,24 @@
 from __future__ import annotations
 
 import hashlib
+from http.client import HTTPException
 import json
 import re
-import tempfile
 import shutil
 import sys
-
-from app.delta_update import prepare_delta
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
 
+from app.delta_update import prepare_delta
 from app.qt.QtCore import QThread, Signal
 
-RELEASE_URL = "https://api.github.com/repos/remake1026/ImageFlow/releases/latest"
+RELEASES_PAGE = "https://github.com/remake1026/ImageFlow/releases"
+LATEST_PAGE = f"{RELEASES_PAGE}/latest"
+RELEASE_URL = f"{LATEST_PAGE}/download/ImageFlow-update.json"
+CHECKSUM_URL = f"{LATEST_PAGE}/download/SHA256SUMS.txt"
+MAX_METADATA_BYTES = 64 * 1024
 MAX_INSTALLER_BYTES = 1024 * 1024 * 1024
 
 
@@ -38,14 +41,13 @@ def parse_release(data: dict, current: str) -> dict | None:
         raise ValueError("新版本没有找到匹配的 Windows 安装包。")
     asset = assets[0]
     url = asset.get("browser_download_url", "")
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or parsed.netloc.lower() != "github.com" or parsed.path != f"/remake1026/ImageFlow/releases/download/{tag}/{name}":
+    if url != f"{RELEASES_PAGE}/download/{tag}/{name}":
         raise ValueError("安装包下载地址无效。")
     digest = asset.get("digest") or ""
     if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
         raise ValueError("安装包缺少 SHA-256 校验值，请联系发布者。")
     size = asset.get("size")
-    if not isinstance(size, int) or not 0 < size <= MAX_INSTALLER_BYTES:
+    if type(size) is not int or not 0 < size <= MAX_INSTALLER_BYTES:
         raise ValueError("安装包大小无效。")
     result = {"current": current, "version": version, "notes": str(data.get("body") or "暂无更新说明"),
             "url": url, "sha256": digest[7:].lower(), "size": size, "name": name}
@@ -59,7 +61,7 @@ def parse_release(data: dict, current: str) -> dict | None:
                 if len(matches) != 1:
                     raise ValueError('Missing delta asset')
                 item = matches[0]
-                expected_url = f'https://github.com/remake1026/ImageFlow/releases/download/{tag}/{filename}'
+                expected_url = f'{RELEASES_PAGE}/download/{tag}/{filename}'
                 if item.get('browser_download_url') != expected_url or not re.fullmatch(r'sha256:[a-fA-F0-9]{64}', item.get('digest') or ''):
                     raise ValueError('Invalid delta asset')
                 if type(item.get('size')) is not int or not 0 < item['size'] <= MAX_INSTALLER_BYTES:
@@ -72,8 +74,88 @@ def parse_release(data: dict, current: str) -> dict | None:
 
 
 def _request(url: str, headers: dict | None = None):
-    accept = "application/vnd.github+json" if url.startswith("https://api.github.com/") else "application/octet-stream"
-    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ImageFlow-Updater", "Accept": accept, **(headers or {})}), timeout=30)
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "ImageFlow-Updater", "Accept": "application/octet-stream", **(headers or {})
+    })
+    return urllib.request.urlopen(request, timeout=30)
+
+
+def _asset_size(url: str) -> int:
+    # 只请求首字节，兼容不支持 Range、但提供完整 Content-Length 的服务器。
+    with _request(url, {"Range": "bytes=0-0", "Accept-Encoding": "identity"}) as response:
+        if response.status == 206:
+            match = re.fullmatch(r"bytes 0-0/([0-9]+)", response.headers.get("Content-Range", ""))
+            if match:
+                return int(match[1])
+        elif response.status == 200:
+            return int(response.headers.get("Content-Length", "0"))
+    raise ValueError("无法确认发布文件大小。")
+
+
+def _release_from_checksums(current: str) -> dict | None:
+    """旧发布缺少更新清单时使用正式发布的校验表，下载地址仅从固定仓库和版本号构造。"""
+    with _request(CHECKSUM_URL) as response:
+        raw = response.read(MAX_METADATA_BYTES + 1)
+    if len(raw) > MAX_METADATA_BYTES:
+        raise ValueError("发布校验表过大。")
+    checksums = {}
+    for line in raw.decode("utf-8-sig").splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([0-9a-fA-F]{64})[ \t]+\*?([^/\\\s]+)", line)
+        if not match or match[2] in checksums:
+            raise ValueError("发布校验表无效或包含重复文件。")
+        checksums[match[2]] = match[1]
+    installers = [name for name in checksums if re.fullmatch(
+        r"ImageFlow-[0-9]+\.[0-9]+\.[0-9]+-Windows-x86-x64-Setup\.exe", name)]
+    if len(installers) != 1:
+        raise ValueError("发布校验表缺少唯一的 Windows 安装包。")
+    version = installers[0].split("-")[1]
+    if version_tuple(version) <= version_tuple(current):
+        return None
+    tag = f"v{version}"
+
+    def asset(name: str) -> dict:
+        url = f"{RELEASES_PAGE}/download/{tag}/{name}"
+        return {"name": name, "browser_download_url": url,
+                "digest": "sha256:" + checksums[name], "size": _asset_size(url)}
+
+    assets = [asset(installers[0])]
+    arch = "x64" if sys.maxsize > 2**32 else "x86"
+    delta = [f"ImageFlow-{version}-{arch}-{suffix}" for suffix in ("manifest.json", "files.bin")]
+    if all(name in checksums for name in delta):
+        try:
+            assets.extend([asset(name) for name in delta])
+        except urllib.error.HTTPError as error:
+            error.close()
+        except (OSError, HTTPException, ValueError):
+            pass  # 增量附件不可用时，仍可下载经过校验的完整安装包。
+    return parse_release({"tag_name": tag, "assets": assets,
+                          "body": "已通过 GitHub 正式发布校验表获取版本信息。"}, current)
+
+
+def check_release(current: str) -> dict | None:
+    """直接访问正式发布附件。每次检查只读小清单，下载仍按固定版本地址校验。"""
+    try:
+        with _request(RELEASE_URL, {"Cache-Control": "no-cache"}) as response:
+            raw = response.read(MAX_METADATA_BYTES + 1)
+    except (OSError, HTTPException) as error:
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
+        # 兼容 1.5.0 等只有 SHA256SUMS.txt 的发布，避免依赖匿名 API 配额。
+        return _release_from_checksums(current)
+    if len(raw) > MAX_METADATA_BYTES:
+        raise ValueError("发布清单过大。")
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise ValueError("GitHub 返回的发布清单格式无效。") from error
+    if (not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1
+            or not isinstance(data.get("tag_name"), str)
+            or not isinstance(data.get("assets"), list)
+            or not all(isinstance(item, dict) for item in data["assets"])):
+        raise ValueError("发布清单格式无效。")
+    return parse_release(data, current)
 
 
 class UpdateCheckWorker(QThread):
@@ -87,14 +169,13 @@ class UpdateCheckWorker(QThread):
 
     def run(self):
         try:
-            with _request(RELEASE_URL) as response:
-                data = json.loads(response.read(2 * 1024 * 1024))
-            self.result.emit(parse_release(data, self.current))
+            self.result.emit(check_release(self.current))
         except urllib.error.HTTPError as error:
+            error.close()
             if error.code == 404:
                 self.release_not_found.emit()
             else:
-                self.failed.emit(str(error))
+                self.failed.emit(f"GitHub 发布文件暂时无法访问（HTTP {error.code}）。")
         except Exception as error:
             self.failed.emit(str(error))
 

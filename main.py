@@ -43,7 +43,7 @@ from app.presets import load_presets, save_presets
 from app.project_io import load_project, save_project
 from app.single_instance import SingleInstance
 from app.shared_export_dialog import SharedExportDialog
-from app.updater import UpdateCheckWorker, UpdateDownloadWorker
+from app.updater import LATEST_PAGE, UpdateCheckWorker, UpdateDownloadWorker
 from app.version import VERSION
 
 
@@ -1523,14 +1523,21 @@ class MainWindow(QMainWindow):
         self._update_check_worker.start()
 
     def _on_update_release_not_found(self) -> None:
-        self.statusBar().clearMessage()
-        self._info("检查更新", "暂未找到已发布的更新版本。\n\n也可能是更新地址或访问权限有问题，请联系软件发布者。")
+        self._on_update_error("暂未找到可用的更新清单。")
 
     def _on_update_error(self, error: str) -> None:
         if hasattr(self, "_update_progress"):
             self._update_progress.close()
         self.statusBar().clearMessage()
-        self._error("更新失败", f"{error}\n\n请检查网络，或稍后重试。")
+        self._offer_release_page("更新失败", error)
+
+    def _offer_release_page(self, title: str, message: str) -> None:
+        answer = QMessageBox.question(
+            self, title, f"{message}\n\n是否在浏览器中打开 ImageFlow 的 GitHub 正式发布页？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes and not QDesktopServices.openUrl(QUrl(LATEST_PAGE)):
+            self._info("GitHub 发布页", f"请在浏览器中打开：\n{LATEST_PAGE}")
 
     def _on_update_checked(self, release: object) -> None:
         self.statusBar().clearMessage()
@@ -1538,7 +1545,7 @@ class MainWindow(QMainWindow):
             self._info("检查更新", f"当前已是最新版本（{VERSION}）。")
             return
         if sys.platform != "win32" or not getattr(sys, "frozen", False):
-            self._info("发现新版本", f"最新版本：{release['version']}\n\n{release['notes']}\n\n请从 GitHub Releases 下载安装包。")
+            self._offer_release_page("发现新版本", f"最新版本：{release['version']}\n\n{release['notes']}")
             return
         answer = QMessageBox.question(self, "发现新版本", f"当前版本：{VERSION}\n最新版本：{release['version']}\n\n{release['notes']}\n\n下载完成后将保存当前任务、关闭并更新 ImageFlow。是否继续？")
         if answer != QMessageBox.StandardButton.Yes:
