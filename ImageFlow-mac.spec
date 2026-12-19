@@ -78,12 +78,13 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='ImageFlow.app',
-    icon=None,
+    icon='resources/imageflow-logo.png',
     bundle_identifier='com.imageflow.desktop',
     info_plist={
         'CFBundleDisplayName': 'ImageFlow',
         'CFBundleShortVersionString': VERSION,
         'CFBundleVersion': VERSION,
+        'LSMinimumSystemVersion': '13.0',
         'NSHighResolutionCapable': True,
     },
 )

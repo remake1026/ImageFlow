@@ -26,7 +26,7 @@ class DeltaTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.old, self.new, self.stage = (self.base / n for n in ('installed', 'new', 'stage'))
         for p in (self.old, self.new, self.stage):
             p.mkdir()

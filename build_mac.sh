@@ -18,9 +18,10 @@ if [[ "$python_arch" != "$arch" ]]; then
   echo "Python 架构 $python_arch 与目标 Mac 架构 $arch 不一致。请安装对应架构的 Python。" >&2
   exit 1
 fi
-"$python" -m pip install -r installer/requirements-build.txt
+"$python" -m pip install -r installer/requirements-build-mac.txt
 QT_QPA_PLATFORM=offscreen "$python" -m unittest discover -s tests -v
 "$python" -m PyInstaller --noconfirm --clean --distpath "dist/mac-$arch" --workpath "build/mac-$arch" ImageFlow-mac.spec
+codesign --verify --deep --strict "dist/mac-$arch/ImageFlow.app"
 mkdir -p releases installer_staging
 stage="$(mktemp -d "$(pwd)/installer_staging/mac-dmg.XXXXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
@@ -33,5 +34,7 @@ if [[ -e "$output" ]]; then
   exit 1
 fi
 hdiutil create -volname ImageFlow -srcfolder "$stage" -format UDZO "$output"
+hdiutil verify "$output"
+(cd releases && shasum -a 256 "$(basename "$output")" > "$(basename "$output").sha256")
 echo "生成完成：$output"
 echo '此构建未使用 Apple Developer ID 签名或公证，分发前请在 Mac 上测试。'

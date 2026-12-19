@@ -146,7 +146,7 @@ class DetailPreviewTests(unittest.TestCase):
             self.assertTrue(self.loader.image.isNull())
             release.set()
             self.wait_for(lambda: not self.loader.image.isNull())
-        self.assertEqual(calls, [paths[0], paths[2]])
+        self.assertEqual(calls, [str(Path(path).resolve()) for path in (paths[0], paths[2])])
         self.assertEqual(self.loader.image.pixelColor(0, 0).blue(), 255)
 
     def test_decode_failure_keeps_preview_available(self):
