@@ -239,6 +239,21 @@ class MacUpdateTests(unittest.TestCase):
         self.assertEqual(update["size"], 3)
         self.assertFalse(update["delta"])
 
+    def test_frozen_mac_request_uses_bundled_ca_path(self):
+        from app.updater import _request
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cafile = root / "certifi" / "cacert.pem"
+            cafile.parent.mkdir()
+            cafile.write_text("test certificate bundle")
+            frozen = SimpleNamespace(platform="darwin", frozen=True, _MEIPASS=directory)
+            with patch("app.updater.sys", frozen), patch("app.updater.ssl.create_default_context") as context, patch(
+                "app.updater.urllib.request.urlopen"
+            ) as open_url:
+                _request(RELEASE_URL)
+            context.assert_called_once_with(cafile=str(cafile))
+            self.assertIs(open_url.call_args.kwargs["context"], context.return_value)
+
     def test_mac_update_opens_dmg_and_closes_application(self):
         from main import MainWindow
         window = Mock()

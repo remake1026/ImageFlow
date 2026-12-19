@@ -94,8 +94,16 @@ def _request(url: str, headers: dict | None = None):
         "User-Agent": "ImageFlow-Updater", "Accept": "application/octet-stream", **(headers or {})
     })
     if sys.platform == "darwin":
-        import certifi
-        return urllib.request.urlopen(request, timeout=30, context=ssl.create_default_context(cafile=certifi.where()))
+        # PyInstaller bundles certificate data under _MEIPASS; use that path
+        # directly because importlib.resources can resolve the frozen package incorrectly.
+        if getattr(sys, "frozen", False):
+            cafile = Path(sys._MEIPASS) / "certifi" / "cacert.pem"
+        else:
+            import certifi
+            cafile = Path(certifi.where())
+        if not cafile.is_file():
+            raise FileNotFoundError(f"HTTPS 根证书文件不存在：{cafile}")
+        return urllib.request.urlopen(request, timeout=30, context=ssl.create_default_context(cafile=str(cafile)))
     return urllib.request.urlopen(request, timeout=30)
 
 
